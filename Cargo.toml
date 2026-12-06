@@ -10,7 +10,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = "0.4"
 dirs = "5"
-reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
+# Use native-tls (Schannel) on Windows to avoid ring's assembly code
+# which causes STATUS_STACK_BUFFER_OVERRUN (0xc0000409) on Windows x64
+reqwest = { version = "0.12", features = ["json", "native-tls"] }
 tokio = { version = "1", features = ["rt", "macros", "time"] }
 # Security dependencies
 keyring = "4.2"
@@ -18,3 +20,6 @@ zeroize = "1.8"
 aes-gcm = "0.10"
 base64 = "0.22"
 argon2 = "0.5"
+
+# Updated Windows API bindings for better compatibility
+windows-sys = "0.61"

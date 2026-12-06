@@ -62,6 +62,7 @@ The sync system implements defense-in-depth with multiple security layers:
 - **10 MB response limit** — Rejects oversized gist responses
 - **20,000 notes max** — Prevents resource exhaustion
 - **1 MB per note** — Individual note size limit
+- **Files >1 MB** — Downloaded via `raw_url` from gist.githubusercontent.com (GitHub API truncates large files)
 - **Versioned sync protocol** — Conflict detection with timestamp-based resolution
 
 #### 4. Filesystem Hardening (Unix)
@@ -70,9 +71,10 @@ The sync system implements defense-in-depth with multiple security layers:
 - Atomic writes via temporary files + rename
 
 #### 5. Memory Safety
-- **`SecretString` wrapper** — Implements `Zeroize` + `Drop` for automatic memory zeroing
+- **`SecretString` wrapper** — Implements `Zeroize` + `Drop` for automatic memory zeroing on release
 - **No `Debug`/`Clone` on secrets** — Prevents accidental logging or duplication
 - **`Arc<SecretString>`** — Shared ownership without cloning sensitive data
+- **Note**: token and passphrase are kept in `SecretString` with cleanup on release; the UI input widget may leave transient copies in memory
 
 ### Setup
 

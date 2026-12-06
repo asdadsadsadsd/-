@@ -15,6 +15,8 @@ const NONCE_LEN: usize = 12;
 const TAG_LEN: usize = 16;
 const KEY_LEN: usize = 32;
 const MAX_PAYLOAD: usize = 10_485_760;
+#[allow(dead_code)]
+const MAX_NOTE_SIZE: usize = 1_048_576;
 const AAD: &[u8] = b"gpui-notes-v1";
 
 pub struct SecretString {

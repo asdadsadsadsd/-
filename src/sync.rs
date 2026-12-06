@@ -39,23 +39,63 @@ pub struct Conflict {
     pub remote_note: Note,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+/// Response from GET /gists (list endpoint)
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+struct GistListItem {
+    id: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    files: HashMap<String, GistFileMeta>,
+}
+
+/// Minimal file metadata from list endpoint (no content field)
+#[derive(Deserialize, Clone, Debug, Default)]
+struct GistFileMeta {
+    #[serde(default)]
+    _raw_url: Option<String>,
+    #[serde(default)]
+    _size: Option<u64>,
+}
+
+/// Response from GET /gists/{id} (detail endpoint)
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+struct GistDetail {
+    id: String,
+    #[serde(default)]
+    files: HashMap<String, GistFileDetail>,
+}
+
+/// File detail from detail endpoint (may have truncated content)
+#[derive(Deserialize, Clone, Debug, Default)]
+struct GistFileDetail {
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    truncated: Option<bool>,
+    #[serde(default)]
+    raw_url: Option<String>,
+}
+
+/// Request body for creating/updating a gist
+#[derive(Serialize, Debug)]
 struct GistFile {
     content: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Debug)]
 struct GistRequest {
     description: String,
     public: bool,
     files: HashMap<String, GistFile>,
 }
 
-#[derive(Deserialize, Clone, Debug)]
-struct GistResponse {
+/// Minimal response from create/update (only need the id)
+#[derive(Deserialize, Debug)]
+struct GistIdResponse {
     id: String,
-    files: HashMap<String, GistFile>,
-    description: String,
 }
 
 fn client() -> Result<Client, String> {
@@ -119,7 +159,7 @@ pub async fn create_gist(data: &CloudData, token: &str, passphrase: &str) -> Res
     )
     .await?;
 
-    let gist: GistResponse = resp.json().await.map_err(|e| e.to_string())?;
+    let gist: GistIdResponse = resp.json().await.map_err(|e| e.to_string())?;
     Ok(gist.id)
 }
 
@@ -182,7 +222,7 @@ pub async fn find_existing_gist(token: &str) -> Result<Option<String>, String> {
             });
         }
 
-        let gists: Vec<GistResponse> = resp.json().await.map_err(|e| e.to_string())?;
+        let gists: Vec<GistListItem> = resp.json().await.map_err(|e| e.to_string())?;
 
         if let Some(gist_id) = select_sync_gist(&gists) {
             return Ok(Some(gist_id));
@@ -197,9 +237,9 @@ pub async fn find_existing_gist(token: &str) -> Result<Option<String>, String> {
     Ok(None)
 }
 
-fn select_sync_gist(gists: &[GistResponse]) -> Option<String> {
+fn select_sync_gist(gists: &[GistListItem]) -> Option<String> {
     for gist in gists {
-        if gist.description == "gpui-notes sync" && gist.files.contains_key(GIST_FILENAME) {
+        if gist.description.as_deref() == Some("gpui-notes sync") && gist.files.contains_key(GIST_FILENAME) {
             return Some(gist.id.clone());
         }
     }
@@ -221,6 +261,11 @@ fn validate_gist_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Determines if a file detail needs to be downloaded from raw_url
+fn needs_raw_download(detail: &GistFileDetail) -> bool {
+    detail.truncated == Some(true) || detail.content.is_none()
+}
+
 pub async fn pull_from_gist(config: &SyncConfig, token: &str, passphrase: &str) -> Result<CloudData, String> {
     let gist_id = config.gist_id.as_ref().ok_or("No gist ID configured")?;
 
@@ -234,14 +279,46 @@ pub async fn pull_from_gist(config: &SyncConfig, token: &str, passphrase: &str) 
         return Err(format!("Response too large: {} bytes (max {})", body.len(), MAX_RESPONSE_SIZE));
     }
 
-    let gist: GistResponse = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+    let gist: GistDetail = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
 
-    let file = gist
+    let file_detail = gist
         .files
         .get(GIST_FILENAME)
         .ok_or("notes.json.enc not found in gist")?;
 
-    let envelope: EncryptedEnvelope = serde_json::from_str(&file.content).map_err(|e| e.to_string())?;
+    // If content is truncated or missing, download from raw_url
+    let content = if needs_raw_download(file_detail) {
+        let raw_url = file_detail.raw_url.as_ref().ok_or("truncated file missing raw_url")?;
+
+        // Security: only allow gist.githubusercontent.com
+        if !raw_url.starts_with("https://gist.githubusercontent.com/") {
+            return Err(format!("raw_url host not allowed: {}", raw_url));
+        }
+
+        let client = client()?;
+        let raw_resp = client
+            .get(raw_url)
+            .bearer_auth(token)
+            .header("Accept", "application/vnd.github.v3+json")
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if !raw_resp.status().is_success() {
+            return Err(format!("Failed to download raw content: {}", raw_resp.status()));
+        }
+
+        let raw_bytes = raw_resp.bytes().await.map_err(|e| e.to_string())?;
+        if raw_bytes.len() > MAX_RESPONSE_SIZE {
+            return Err(format!("Raw content too large: {} bytes (max {})", raw_bytes.len(), MAX_RESPONSE_SIZE));
+        }
+
+        String::from_utf8(raw_bytes.to_vec()).map_err(|e| e.to_string())?
+    } else {
+        file_detail.content.clone().ok_or("file content is missing")?
+    };
+
+    let envelope: EncryptedEnvelope = serde_json::from_str(&content).map_err(|e| e.to_string())?;
     let decrypted = envelope.decrypt(passphrase)?;
 
     if decrypted.len() > MAX_PAYLOAD {
@@ -266,6 +343,17 @@ pub async fn pull_from_gist(config: &SyncConfig, token: &str, passphrase: &str) 
     }
 
     Ok(data)
+}
+
+/// Pure merge function for push - takes local and remote, returns merged CloudData
+/// This is separate from the UI merge to allow testing
+#[allow(dead_code)]
+pub fn merge_for_push(
+    local: CloudData,
+    remote: CloudData,
+    next_id: &mut dyn FnMut() -> u64,
+) -> (CloudData, Vec<Conflict>) {
+    merge(local, remote, next_id)
 }
 
 pub fn merge(
@@ -463,17 +551,17 @@ mod tests {
     #[test]
     fn test_select_sync_gist_exact_match() {
         let gists = vec![
-            GistResponse {
+            GistListItem {
                 id: "abc123".to_string(),
-                description: "other".to_string(),
+                description: Some("other".to_string()),
                 files: HashMap::new(),
             },
-            GistResponse {
+            GistListItem {
                 id: "def456".to_string(),
-                description: "gpui-notes sync".to_string(),
+                description: Some("gpui-notes sync".to_string()),
                 files: {
                     let mut m = HashMap::new();
-                    m.insert("notes.json.enc".to_string(), GistFile { content: "{}".to_string() });
+                    m.insert("notes.json.enc".to_string(), GistFileMeta { _raw_url: None, _size: None });
                     m
                 },
             },
@@ -483,11 +571,28 @@ mod tests {
     }
 
     #[test]
+    fn test_select_sync_gist_null_description() {
+        let gists = vec![
+            GistListItem {
+                id: "abc123".to_string(),
+                description: None,
+                files: {
+                    let mut m = HashMap::new();
+                    m.insert("notes.json.enc".to_string(), GistFileMeta { _raw_url: None, _size: None });
+                    m
+                },
+            },
+        ];
+        let result = select_sync_gist(&gists);
+        assert_eq!(result, None);
+    }
+
+    #[test]
     fn test_select_sync_gist_no_file() {
         let gists = vec![
-            GistResponse {
+            GistListItem {
                 id: "abc123".to_string(),
-                description: "gpui-notes sync".to_string(),
+                description: Some("gpui-notes sync".to_string()),
                 files: HashMap::new(),
             },
         ];
@@ -498,18 +603,48 @@ mod tests {
     #[test]
     fn test_select_sync_gist_no_match() {
         let gists = vec![
-            GistResponse {
+            GistListItem {
                 id: "abc123".to_string(),
-                description: "other".to_string(),
+                description: Some("other".to_string()),
                 files: {
                     let mut m = HashMap::new();
-                    m.insert("notes.json.enc".to_string(), GistFile { content: "{}".to_string() });
+                    m.insert("notes.json.enc".to_string(), GistFileMeta { _raw_url: None, _size: None });
                     m
                 },
             },
         ];
         let result = select_sync_gist(&gists);
         assert_eq!(result, None);
+    }
+
+    #[test]
+    fn test_needs_raw_download_truncated() {
+        let detail = GistFileDetail {
+            content: Some("partial".to_string()),
+            truncated: Some(true),
+            raw_url: Some("https://gist.githubusercontent.com/xxx".to_string()),
+        };
+        assert!(needs_raw_download(&detail));
+    }
+
+    #[test]
+    fn test_needs_raw_download_no_content() {
+        let detail = GistFileDetail {
+            content: None,
+            truncated: Some(false),
+            raw_url: Some("https://gist.githubusercontent.com/xxx".to_string()),
+        };
+        assert!(needs_raw_download(&detail));
+    }
+
+    #[test]
+    fn test_needs_raw_download_complete() {
+        let detail = GistFileDetail {
+            content: Some("complete".to_string()),
+            truncated: Some(false),
+            raw_url: None,
+        };
+        assert!(!needs_raw_download(&detail));
     }
 
     #[test]
@@ -538,5 +673,83 @@ mod tests {
     fn test_validate_gist_id_invalid_length() {
         assert!(validate_gist_id("abc").is_err());
         assert!(validate_gist_id("0123456789abcdef0123456789abcdef012345678").is_err()); // 41 chars
+    }
+
+    #[test]
+    fn test_gist_list_item_deserialization() {
+        let json = r#"{
+            "id": "abc123",
+            "description": null,
+            "files": {
+                "notes.json.enc": {
+                    "raw_url": "https://gist.githubusercontent.com/xxx",
+                    "size": 123
+                }
+            }
+        }"#;
+        let item: GistListItem = serde_json::from_str(json).unwrap();
+        assert_eq!(item.id, "abc123");
+        assert_eq!(item.description, None);
+        assert!(item.files.contains_key("notes.json.enc"));
+    }
+
+    #[test]
+    fn test_gist_detail_deserialization_full_content() {
+        let json = r#"{
+            "id": "abc123",
+            "files": {
+                "notes.json.enc": {
+                    "content": "full content here",
+                    "truncated": false,
+                    "raw_url": "https://gist.githubusercontent.com/xxx"
+                }
+            }
+        }"#;
+        let detail: GistDetail = serde_json::from_str(json).unwrap();
+        assert_eq!(detail.id, "abc123");
+        let file = detail.files.get("notes.json.enc").unwrap();
+        assert_eq!(file.content, Some("full content here".to_string()));
+        assert_eq!(file.truncated, Some(false));
+    }
+
+    #[test]
+    fn test_gist_detail_deserialization_truncated() {
+        let json = r#"{
+            "id": "abc123",
+            "files": {
+                "notes.json.enc": {
+                    "content": "partial",
+                    "truncated": true,
+                    "raw_url": "https://gist.githubusercontent.com/xxx"
+                }
+            }
+        }"#;
+        let detail: GistDetail = serde_json::from_str(json).unwrap();
+        let file = detail.files.get("notes.json.enc").unwrap();
+        assert_eq!(file.content, Some("partial".to_string()));
+        assert_eq!(file.truncated, Some(true));
+        assert!(needs_raw_download(file));
+    }
+
+    #[test]
+    fn test_merge_for_push() {
+        let mut next_id = 100;
+        let local = CloudData {
+            notes: vec![make_note(1, "Local Note", 100)],
+            trash: vec![],
+            version: 1,
+            updated_at: "2024-01-01T00:00:00Z".to_string(),
+        };
+        let remote = CloudData {
+            notes: vec![make_note(2, "Remote Note", 200)],
+            trash: vec![],
+            version: 1,
+            updated_at: "2024-01-01T00:00:00Z".to_string(),
+        };
+        let (merged, conflicts) = merge_for_push(local, remote, &mut || { next_id += 1; next_id });
+        assert_eq!(merged.notes.len(), 2);
+        assert!(conflicts.is_empty());
+        assert!(merged.notes.iter().any(|n| n.title == "Local Note"));
+        assert!(merged.notes.iter().any(|n| n.title == "Remote Note"));
     }
 }

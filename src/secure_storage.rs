@@ -60,11 +60,23 @@ pub fn validate_token_format(token: &str) -> Result<(), String> {
     if token.is_empty() {
         return Err("Token cannot be empty".to_string());
     }
-    if !token.starts_with("ghp_") && !token.starts_with("github_pat_") {
-        return Err("Invalid token format. Expected GitHub Personal Access Token (ghp_...) or Fine-grained PAT (github_pat_...)".to_string());
+    // GitHub tokens: classic (ghp_), fine-grained (github_pat_), GitHub App (ghu_, ghs_, ghr_, gho_)
+    // Accept any gh*_ or github_pat_ prefix for broader compatibility
+    let valid_prefix = token.starts_with("ghp_")
+        || token.starts_with("github_pat_")
+        || token.starts_with("ghu_")
+        || token.starts_with("ghs_")
+        || token.starts_with("ghr_")
+        || token.starts_with("gho_");
+    if !valid_prefix {
+        return Err("Invalid token format. Expected GitHub Personal Access Token (ghp_...), Fine-grained PAT (github_pat_...), or GitHub App token (gh*_...)".to_string());
     }
     if token.len() < 20 {
         return Err("Token appears too short".to_string());
+    }
+    // Prevent excessively long tokens that could cause buffer issues
+    if token.len() > 500 {
+        return Err("Token exceeds maximum length".to_string());
     }
     Ok(())
 }
