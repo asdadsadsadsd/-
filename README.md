@@ -21,12 +21,21 @@ cargo run --release
 | `Ctrl+F` (`Cmd+F` on macOS) | Focus search |
 | `Ctrl+T` (`Cmd+T` on macOS) | Toggle trash |
 | `Delete` (`Cmd+Delete` on macOS) | Move to trash / delete forever |
+| `P` | Toggle pin (star) |
+| `↑` / `↓` | Navigate notes list |
+| `Enter` | Focus title for editing |
+| `Escape` | Focus search |
 
 All other actions use the mouse. Changes auto-save as you type.
 
+## Features
+
+- **Pinned notes** — Press `P` or click the ★ button to pin/unpin. Pinned notes stay at the top of the list with a gold star indicator.
+- **Keyboard navigation** — Full list navigation with arrow keys, Enter to edit, Escape to return to search.
+
 ## Trash
 
-- **Delete** (or `x borrar` button) moves the note to trash — no confirmation, since it's recoverable.
+- **Delete** (or `x borrar` button / `Delete` key) moves the note to trash — no confirmation, since it's recoverable.
 - In trash: **Restore**, **Delete forever** (asks confirmation), and **Empty trash** (asks confirmation). Search also filters trash.
 - Notes auto-purge after **30 days** (`TRASH_DAYS` constant in `main.rs`). Each trashed note shows days remaining.
 

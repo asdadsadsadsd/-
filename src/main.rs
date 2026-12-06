@@ -14,7 +14,7 @@ use gpui_kit::{
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-actions!(notes, [NewNote, FocusSearch, ToggleTrash, DeleteNote]);
+actions!(notes, [NewNote, FocusSearch, ToggleTrash, DeleteNote, SelectNext, SelectPrev, SelectNote, EscapeList, TogglePin]);
 
 const TRASH_DAYS: i64 = 30;
 
@@ -99,6 +99,7 @@ fn list_item(
     key: &'static str,
     id: u64,
     active: bool,
+    pinned: bool,
     title: String,
     sub: String,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -119,6 +120,13 @@ fn list_item(
                 .flex_none()
                 .text_color(rgb(FG))
                 .child(if active { ">" } else { "" }),
+        )
+        .child(
+            div()
+                .w(px(16.))
+                .flex_none()
+                .text_color(rgb(if pinned { 0xf0c674 } else { DIM }))
+                .child(if pinned { "★" } else { "" }),
         )
         .child(
             v_flex()
@@ -221,6 +229,8 @@ struct Note {
     title: String,
     body: String,
     updated: i64,
+    #[serde(default)]
+    pinned: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -396,7 +406,7 @@ impl NotesApp {
                     || n.body.to_lowercase().contains(&q)
             })
             .collect();
-        v.sort_by(|a, b| b.updated.cmp(&a.updated));
+        v.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| b.updated.cmp(&a.updated)));
         v.into_iter().map(|n| n.id).collect()
     }
 
@@ -512,6 +522,7 @@ impl NotesApp {
             title: String::new(),
             body: String::new(),
             updated: now(),
+            pinned: false,
         });
         let _ = self.persist();
         self.select(id, window, cx);
@@ -536,6 +547,55 @@ impl NotesApp {
                 } else if matches!(self.confirm, Some(Confirm::DeleteForever)) {
                     self.delete_forever(cx);
                 }
+            }
+        }
+    }
+
+    fn select_next(&mut self, _: &SelectNext, window: &mut Window, cx: &mut Context<Self>) {
+        if self.view != View::Notes { return; }
+        let q = self.search.read(cx).value().to_string();
+        let ids = self.sorted_ids(&q);
+        if let Some(current) = self.selected {
+            if let Some(pos) = ids.iter().position(|&id| id == current) {
+                let next = ids.get((pos + 1).min(ids.len() - 1)).copied();
+                if let Some(id) = next { self.select(id, window, cx); }
+            }
+        } else if let Some(first) = ids.first().copied() {
+            self.select(first, window, cx);
+        }
+    }
+
+    fn select_prev(&mut self, _: &SelectPrev, window: &mut Window, cx: &mut Context<Self>) {
+        if self.view != View::Notes { return; }
+        let q = self.search.read(cx).value().to_string();
+        let ids = self.sorted_ids(&q);
+        if let Some(current) = self.selected {
+            if let Some(pos) = ids.iter().position(|&id| id == current) {
+                let prev = ids.get(pos.saturating_sub(1)).copied();
+                if let Some(id) = prev { self.select(id, window, cx); }
+            }
+        } else if let Some(last) = ids.last().copied() {
+            self.select(last, window, cx);
+        }
+    }
+
+    fn select_note(&mut self, _: &SelectNote, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected.is_some() {
+            self.title.update(cx, |s, cx| s.focus(window, cx));
+        }
+    }
+
+    fn escape_list(&mut self, _: &EscapeList, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |s, cx| s.focus(window, cx));
+    }
+
+    fn toggle_pin(&mut self, _: &TogglePin, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.selected {
+            if let Some(n) = self.notes.iter_mut().find(|n| n.id == id) {
+                n.pinned = !n.pinned;
+                n.updated = now();
+                let _ = self.persist();
+                cx.notify();
             }
         }
     }
@@ -653,6 +713,7 @@ impl NotesApp {
                     "note",
                     id,
                     self.selected == Some(id),
+                    n.pinned,
                     shown_title(&n.title),
                     format!("{}  {}", fmt_date(n.updated), preview),
                     cx.listener(move |this, _, window, cx| this.select(id, window, cx)),
@@ -670,6 +731,7 @@ impl NotesApp {
                     "trash",
                     id,
                     self.selected_trash == Some(id),
+                    false,
                     shown_title(&t.note.title),
                     format!("{}  quedan {}d", fmt_date(t.deleted_at), days_left(t.deleted_at)),
                     cx.listener(move |this, _, _, cx| this.select_trash(id, cx)),
@@ -779,6 +841,18 @@ impl NotesApp {
                     )
                     .child(link("delete", "x", "borrar", "supr", MID).on_click(cx.listener(
                         |this, _, window, cx| this.trash_selected(window, cx),
+                    )))
+                    .child(link("pin", "★", "fijar", "p", MID).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            if let Some(id) = this.selected {
+                                if let Some(n) = this.notes.iter_mut().find(|n| n.id == id) {
+                                    n.pinned = !n.pinned;
+                                    n.updated = now();
+                                    let _ = this.persist();
+                                    cx.notify();
+                                }
+                            }
+                        },
                     )))
                     .child(self.trash_link(cx));
                 let actions_panel = panel("acciones").px_4().py_3().child(actions);
@@ -1019,6 +1093,11 @@ impl Render for NotesApp {
             .on_action(cx.listener(Self::focus_search))
             .on_action(cx.listener(Self::toggle_trash))
             .on_action(cx.listener(Self::delete_note))
+            .on_action(cx.listener(Self::select_next))
+            .on_action(cx.listener(Self::select_prev))
+            .on_action(cx.listener(Self::select_note))
+            .on_action(cx.listener(Self::escape_list))
+            .on_action(cx.listener(Self::toggle_pin))
             .size_full()
             .bg(rgb(BG))
             .text_color(rgb(FG))
@@ -1068,6 +1147,11 @@ fn main() {
                 KeyBinding::new(find_key, FocusSearch, Some("NotesApp")),
                 KeyBinding::new(trash_key, ToggleTrash, Some("NotesApp")),
                 KeyBinding::new("delete", DeleteNote, Some("NotesApp")),
+                KeyBinding::new("up", SelectPrev, Some("NotesApp")),
+                KeyBinding::new("down", SelectNext, Some("NotesApp")),
+                KeyBinding::new("enter", SelectNote, Some("NotesApp")),
+                KeyBinding::new("escape", EscapeList, Some("NotesApp")),
+                KeyBinding::new("p", TogglePin, Some("NotesApp")),
             ]);
 
             let options = WindowOptions {
