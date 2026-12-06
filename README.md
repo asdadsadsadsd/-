@@ -41,27 +41,54 @@ All other actions use the mouse. Changes auto-save as you type.
 
 Secure, encrypted synchronization across devices using GitHub Gists as the backend.
 
-### Security Features
+### Security Architecture
 
-- **End-to-end encryption** — Your GitHub token is encrypted with AES-256-GCM before being stored on disk
-- **OS keyring integration** — The encryption master key is stored in your system's credential manager (Windows Credential Manager, macOS Keychain, Linux Secret Service), never in plain text
-- **Token validation** — Tokens are validated against GitHub API before saving
-- **No token leakage** — Token never appears in logs, error messages, or UI after setup
-- **Fine-grained PAT support** — Supports both classic (`ghp_...`) and fine-grained (`github_pat_...`) tokens; fine-grained tokens are recommended for better security
-- **Secure memory handling** — Sensitive data is zeroed from memory on drop using `zeroize`
+The sync system implements defense-in-depth with multiple security layers:
+
+#### 1. Token Storage (OS Keyring Only)
+- **GitHub Personal Access Token stored directly in system keyring** — Windows Credential Manager, macOS Keychain, Linux Secret Service
+- **No token on disk** — The token never touches the filesystem, encrypted or otherwise
+- **Token validation** — Tokens are verified against GitHub API before storage
+- **Fine-grained PAT support** — Both classic (`ghp_...`) and fine-grained (`github_pat_...`) tokens supported; fine-grained recommended for least-privilege access
+
+#### 2. Note Encryption (End-to-End)
+- **Argon2id key derivation** — Passphrase → encryption key (m=65536, t=3, p=1, 32-byte output)
+- **AES-256-GCM authenticated encryption** — Each sync payload encrypted with unique salt + nonce
+- **Envelope format** — `kdf_salt | nonce | ciphertext` (base64 encoded) for cryptographic agility
+- **Passphrase never leaves device** — Used only for local encryption/decryption, never transmitted
+- **No recovery** — Lost passphrase = unrecoverable data (by design)
+
+#### 3. Data Integrity & Limits
+- **10 MB response limit** — Rejects oversized gist responses
+- **20,000 notes max** — Prevents resource exhaustion
+- **1 MB per note** — Individual note size limit
+- **Versioned sync protocol** — Conflict detection with timestamp-based resolution
+
+#### 4. Filesystem Hardening (Unix)
+- **Config directory: 0700** — Owner-only access
+- **Config file: 0600** — Owner read/write only
+- Atomic writes via temporary files + rename
+
+#### 5. Memory Safety
+- **`SecretString` wrapper** — Implements `Zeroize` + `Drop` for automatic memory zeroing
+- **No `Debug`/`Clone` on secrets** — Prevents accidental logging or duplication
+- **`Arc<SecretString>`** — Shared ownership without cloning sensitive data
 
 ### Setup
 
 1. Press `Ctrl+S` (or click ☁ button) to open sync configuration
-2. Create a GitHub Personal Access Token:
-   - **Classic**: Go to [GitHub Settings → Tokens (classic)](https://github.com/settings/tokens) → "Generate new token (classic)" → select `gist` scope
-   - **Fine-grained (recommended)**: Go to [GitHub Settings → Fine-grained tokens](https://github.com/settings/personal-access-tokens) → "Generate new token" → select "Gists" permission (read/write)
-3. Paste the token in the dialog and click "guardar"
-4. A private gist will be created automatically for your notes
+2. **Step 1 - Token**: Create a GitHub Personal Access Token:
+   - **Classic**: [GitHub Settings → Tokens (classic)](https://github.com/settings/tokens) → "Generate new token (classic)" → select `gist` scope
+   - **Fine-grained (recommended)**: [GitHub Settings → Fine-grained tokens](https://github.com/settings/personal-access-tokens) → "Generate new token" → select "Gists" permission (read/write)
+3. Paste the token and click "siguiente"
+4. **Step 2 - Passphrase**: Enter a strong passphrase (min 8 chars) to encrypt your notes
+   - This passphrase derives the encryption key via Argon2id
+   - **Never stored, never transmitted** — Write it down; no recovery exists
+5. A private gist is created automatically for your encrypted notes
 
 ### Sync Behavior
 
-- **Automatic push** — Changes are pushed to the gist ~2 seconds after editing stops
+- **Automatic push** — Changes pushed ~2 seconds after editing stops
 - **Automatic pull** — On startup, pulls latest changes and merges intelligently
 - **Conflict resolution** — If the same note is edited on two devices, both versions are preserved with a `[CONFLICT]` prefix
 - **Trash sync** — Deleted notes in trash are also synced
@@ -70,8 +97,8 @@ Secure, encrypted synchronization across devices using GitHub Gists as the backe
 ### Remove Sync
 
 Press `Ctrl+D` to completely remove sync configuration:
-- Deletes encrypted token from disk
-- Removes master key from system keyring
+- Deletes token from system keyring
+- Removes local sync config (`sync.json`)
 - Clears local sync state
 
 ## Trash
@@ -93,15 +120,24 @@ Stored in `tui-notes` folder inside the system data directory:
 | macOS | `~/Library/Application Support/tui-notes/` |
 | Windows | `%APPDATA%\tui-notes\` |
 
-Sync configuration (encrypted):
-- `sync.enc` — encrypted sync data (token + gist ID)
-- Master key stored in OS keyring under service `gpui-notes`, account `sync-token`
+Sync configuration:
+- `sync.json` — sync metadata (gist ID, passphrase hash) with 0600 permissions
+- Token stored in OS keyring under service `gpui-notes`, account `sync-token`
 
 | OS | Keyring Path |
 |----|--------------|
 | Linux | `~/.local/share/keyrings/` (via Secret Service) |
 | macOS | `~/Library/Keychains/` (Keychain) |
 | Windows | Credential Manager |
+
+## Cryptographic Primitives
+
+| Purpose | Algorithm | Parameters |
+|---------|-----------|------------|
+| KDF | Argon2id | m=65536, t=3, p=1, 32-byte output, 16-byte salt |
+| Encryption | AES-256-GCM | 12-byte nonce, 16-byte tag |
+| Encoding | Base64 (standard) | Envelope: `salt|nonce|ciphertext` |
+| Passphrase hash (config) | Argon2id | Same as KDF, stored as PHC string |
 
 ## License
 

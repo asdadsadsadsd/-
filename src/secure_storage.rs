@@ -1,160 +1,29 @@
-use aes_gcm::{
-    aead::{Aead, AeadCore, KeyInit, OsRng},
-    Aes256Gcm, Nonce,
-};
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+use crate::crypto::SecretString;
+use crate::sync::SyncConfig;
 use keyring::Entry;
-use rand::RngCore;
 use std::path::PathBuf;
-use zeroize::Zeroize;
+use std::sync::Arc;
 
 const SERVICE_NAME: &str = "gpui-notes";
 const KEYRING_ACCOUNT: &str = "sync-token";
-const CONFIG_FILE: &str = "sync.enc";
+const CONFIG_FILE: &str = "sync.json";
 const APP_DIR: &str = "gpui-notes";
 
-struct EncryptionKey([u8; 32]);
-
-impl Zeroize for EncryptionKey {
-    fn zeroize(&mut self) {
-        self.0.zeroize();
-    }
-}
-
-impl Drop for EncryptionKey {
-    fn drop(&mut self) {
-        self.zeroize();
-    }
-}
-
-impl EncryptionKey {
-    fn derive() -> Result<Self, String> {
-        let entry = Entry::new(SERVICE_NAME, KEYRING_ACCOUNT).map_err(|e| e.to_string())?;
-
-        let master_key = match entry.get_password() {
-            Ok(key) => {
-                let decoded = STANDARD.decode(&key).map_err(|e| e.to_string())?;
-                if decoded.len() != 32 {
-                    return Err("Invalid master key length".to_string());
-                }
-                let mut arr = [0u8; 32];
-                arr.copy_from_slice(&decoded);
-                arr
-            }
-            Err(keyring::Error::NoEntry) => {
-                let mut key = [0u8; 32];
-                OsRng.fill_bytes(&mut key);
-                let encoded = STANDARD.encode(&key);
-                entry.set_password(&encoded).map_err(|e| e.to_string())?;
-                key
-            }
-            Err(e) => return Err(e.to_string()),
-        };
-
-        Ok(EncryptionKey(master_key))
-    }
-}
-
-struct EncryptedData {
-    nonce: [u8; 12],
-    ciphertext: Vec<u8>,
-}
-
-impl Zeroize for EncryptedData {
-    fn zeroize(&mut self) {
-        self.nonce.zeroize();
-        self.ciphertext.zeroize();
-    }
-}
-
-impl Drop for EncryptedData {
-    fn drop(&mut self) {
-        self.zeroize();
-    }
-}
-
-impl EncryptedData {
-    fn encrypt(data: &[u8], key: &EncryptionKey) -> Result<Self, String> {
-        let cipher = Aes256Gcm::new(&key.0.into());
-        let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
-        let ciphertext = cipher
-            .encrypt(&nonce, data)
-            .map_err(|e| format!("Encryption failed: {}", e))?;
-        Ok(EncryptedData {
-            nonce: nonce.into(),
-            ciphertext,
-        })
-    }
-
-    fn decrypt(&self, key: &EncryptionKey) -> Result<Vec<u8>, String> {
-        let cipher = Aes256Gcm::new(&key.0.into());
-        let nonce = Nonce::from_slice(&self.nonce);
-        cipher
-            .decrypt(nonce, self.ciphertext.as_ref())
-            .map_err(|e| format!("Decryption failed: {}", e))
-    }
-
-    fn to_base64(&self) -> String {
-        let mut combined = Vec::with_capacity(12 + self.ciphertext.len());
-        combined.extend_from_slice(&self.nonce);
-        combined.extend_from_slice(&self.ciphertext);
-        STANDARD.encode(&combined)
-    }
-
-    fn from_base64(encoded: &str) -> Result<Self, String> {
-        let decoded = STANDARD.decode(encoded).map_err(|e| e.to_string())?;
-        if decoded.len() < 12 {
-            return Err("Invalid encrypted data".to_string());
-        }
-        let mut nonce = [0u8; 12];
-        nonce.copy_from_slice(&decoded[..12]);
-        Ok(EncryptedData {
-            nonce,
-            ciphertext: decoded[12..].to_vec(),
-        })
-    }
-}
-
-fn config_path() -> PathBuf {
-    let mut p = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-    p.push(APP_DIR);
-    p.push(CONFIG_FILE);
-    p
-}
-
-fn ensure_config_dir() -> Result<(), String> {
-    let path = config_path();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    Ok(())
-}
-
 pub fn store_token(token: &str) -> Result<(), String> {
-    let key = EncryptionKey::derive()?;
-    let encrypted = EncryptedData::encrypt(token.as_bytes(), &key)?;
-    ensure_config_dir()?;
-    std::fs::write(config_path(), encrypted.to_base64()).map_err(|e| e.to_string())
+    let entry = Entry::new(SERVICE_NAME, KEYRING_ACCOUNT).map_err(|e| e.to_string())?;
+    entry.set_password(token).map_err(|e| e.to_string())
 }
 
-pub fn load_token() -> Result<Option<String>, String> {
-    let path = config_path();
-    if !path.exists() {
-        return Ok(None);
+pub fn load_token() -> Result<Option<Arc<SecretString>>, String> {
+    let entry = Entry::new(SERVICE_NAME, KEYRING_ACCOUNT).map_err(|e| e.to_string())?;
+    match entry.get_password() {
+        Ok(token) => Ok(Some(Arc::new(SecretString::new(token)))),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(e) => Err(e.to_string()),
     }
-    let encoded = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let encrypted = EncryptedData::from_base64(&encoded)?;
-    let key = EncryptionKey::derive()?;
-    let decrypted = encrypted.decrypt(&key)?;
-    let token = String::from_utf8(decrypted).map_err(|e| e.to_string())?;
-    Ok(Some(token))
 }
 
 pub fn delete_token() -> Result<(), String> {
-    let path = config_path();
-    if path.exists() {
-        std::fs::remove_file(path).map_err(|e| e.to_string())?;
-    }
     let entry = Entry::new(SERVICE_NAME, KEYRING_ACCOUNT).map_err(|e| e.to_string())?;
     entry.delete_credential().map_err(|e| e.to_string())
 }
@@ -195,5 +64,61 @@ pub async fn test_token(token: &str) -> Result<(), String> {
         });
     }
 
+    Ok(())
+}
+
+fn config_dir() -> PathBuf {
+    let mut p = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    p.push(APP_DIR);
+    p
+}
+
+fn config_path() -> PathBuf {
+    config_dir().join(CONFIG_FILE)
+}
+
+pub fn save_sync_config(config: &SyncConfig) -> Result<(), String> {
+    let dir = config_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+
+    let json = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&dir).map_err(|e| e.to_string())?.permissions();
+        perms.set_mode(0o700);
+        std::fs::set_permissions(&dir, perms).map_err(|e| e.to_string())?;
+    }
+
+    let tmp = config_path().with_extension("json.tmp");
+    std::fs::write(&tmp, &json).map_err(|e| e.to_string())?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&tmp).map_err(|e| e.to_string())?.permissions();
+        perms.set_mode(0o600);
+        std::fs::set_permissions(&tmp, perms).map_err(|e| e.to_string())?;
+    }
+
+    std::fs::rename(&tmp, config_path()).map_err(|e| e.to_string())
+}
+
+pub fn load_sync_config() -> Result<Option<SyncConfig>, String> {
+    let path = config_path();
+    if !path.exists() {
+        return Ok(None);
+    }
+    let json = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let config: SyncConfig = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+    Ok(Some(config))
+}
+
+pub fn delete_sync_config() -> Result<(), String> {
+    let path = config_path();
+    if path.exists() {
+        std::fs::remove_file(path).map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
