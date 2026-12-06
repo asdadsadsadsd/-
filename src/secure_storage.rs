@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 const SERVICE_NAME: &str = "gpui-notes";
 const KEYRING_ACCOUNT: &str = "sync-token";
+const PASSPHRASE_ACCOUNT: &str = "notes-passphrase";
 const CONFIG_FILE: &str = "sync.json";
 const APP_DIR: &str = "gpui-notes";
 
@@ -25,7 +26,34 @@ pub fn load_token() -> Result<Option<Arc<SecretString>>, String> {
 
 pub fn delete_token() -> Result<(), String> {
     let entry = Entry::new(SERVICE_NAME, KEYRING_ACCOUNT).map_err(|e| e.to_string())?;
-    entry.delete_credential().map_err(|e| e.to_string())
+    match entry.delete_credential() {
+        Ok(()) => Ok(()),
+        Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+pub fn store_passphrase(passphrase: &str) -> Result<(), String> {
+    let entry = Entry::new(SERVICE_NAME, PASSPHRASE_ACCOUNT).map_err(|e| e.to_string())?;
+    entry.set_password(passphrase).map_err(|e| e.to_string())
+}
+
+pub fn load_passphrase() -> Result<Option<Arc<SecretString>>, String> {
+    let entry = Entry::new(SERVICE_NAME, PASSPHRASE_ACCOUNT).map_err(|e| e.to_string())?;
+    match entry.get_password() {
+        Ok(passphrase) => Ok(Some(Arc::new(SecretString::new(passphrase)))),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+pub fn delete_passphrase() -> Result<(), String> {
+    let entry = Entry::new(SERVICE_NAME, PASSPHRASE_ACCOUNT).map_err(|e| e.to_string())?;
+    match entry.delete_credential() {
+        Ok(()) => Ok(()),
+        Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 pub fn validate_token_format(token: &str) -> Result<(), String> {
@@ -81,8 +109,6 @@ pub fn save_sync_config(config: &SyncConfig) -> Result<(), String> {
     let dir = config_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
 
-    let json = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
-
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -91,15 +117,29 @@ pub fn save_sync_config(config: &SyncConfig) -> Result<(), String> {
         std::fs::set_permissions(&dir, perms).map_err(|e| e.to_string())?;
     }
 
-    let tmp = config_path().with_extension("json.tmp");
-    std::fs::write(&tmp, &json).map_err(|e| e.to_string())?;
+    let json = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
 
-    #[cfg(unix)]
+    let tmp = config_path().with_extension("json.tmp");
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&tmp).map_err(|e| e.to_string())?.permissions();
-        perms.set_mode(0o600);
-        std::fs::set_permissions(&tmp, perms).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::fs::OpenOptions;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)
+                .map_err(|e| e.to_string())?;
+            use std::io::Write;
+            file.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
+            file.flush().map_err(|e| e.to_string())?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&tmp, &json).map_err(|e| e.to_string())?;
+        }
     }
 
     std::fs::rename(&tmp, config_path()).map_err(|e| e.to_string())

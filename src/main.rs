@@ -17,8 +17,10 @@ use gpui_kit::{
     *,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use sync::{CloudData, SyncConfig, merge, pull_from_gist, push_to_gist, create_gist};
-use secure_storage::{load_sync_config, save_sync_config, delete_sync_config};
+use sync::{CloudData, SyncConfig, merge, pull_from_gist, push_to_gist, create_gist, find_existing_gist};
+use secure_storage::{load_sync_config, save_sync_config, delete_sync_config, load_token, load_passphrase, store_token, store_passphrase, delete_token, delete_passphrase};
+use crate::crypto::SecretString;
+use std::sync::Arc;
 
 actions!(notes, [NewNote, FocusSearch, ToggleTrash, DeleteNote, SelectNext, SelectPrev, SelectNote, EscapeList, TogglePin, ConfigureSync, RemoveSync]);
 
@@ -325,10 +327,9 @@ fn write_json<T: Serialize>(path: &PathBuf, items: &[T]) -> Result<(), String> {
 
 fn load_notes(path: &PathBuf) -> Vec<Note> {
     let mut notes: Vec<Note> = load_json(path);
-    let mut next = notes.iter().map(|n| n.id).max().unwrap_or(0) + 1;
-    for n in notes.iter_mut().filter(|n| n.id == 0) {
-        n.id = next;
-        next += 1;
+    let next = notes.iter().map(|n| n.id).max().unwrap_or(0) + 1;
+    for (i, n) in notes.iter_mut().filter(|n| n.id == 0).enumerate() {
+        n.id = next + i as u64;
     }
     notes
 }
@@ -378,8 +379,8 @@ struct NotesApp {
     show_sync_setup: bool,
     sync_setup_step: SyncSetupStep,
     sync_setup_input: Entity<InputState>,
-    sync_token: Option<String>,
-    sync_passphrase: Option<String>,
+    sync_token: Option<Arc<SecretString>>,
+    sync_passphrase: Option<Arc<SecretString>>,
 
     focus_handle: FocusHandle,
     search: Entity<InputState>,
@@ -438,18 +439,7 @@ impl NotesApp {
                                     updated_at: chrono::Utc::now().to_rfc3339(),
                                 };
                                 if let (Some(token), Some(passphrase)) = (token, passphrase) {
-                                    match push_to_gist(&cfg, &data, &token, &passphrase).await {
-                                        Err(e) if e.starts_with("GIST_CREATED:") => {
-                                            let new_gist_id = e.strip_prefix("GIST_CREATED:").unwrap();
-                                            this.update(cx, |this, cx| {
-                                                if let Some(ref mut cfg) = this.sync_config {
-                                                    cfg.gist_id = Some(new_gist_id.to_string());
-                                                    let _ = save_sync_config(cfg);
-                                                }
-                                                this.sync_status = SyncStatus::Synced;
-                                                cx.notify();
-                                            }).ok();
-                                        }
+                                    match push_to_gist(&cfg, &data, token.expose_secret(), passphrase.expose_secret()).await {
                                         Err(e) => {
                                             this.update(cx, |this, cx| {
                                                 this.sync_status = SyncStatus::Error;
@@ -509,13 +499,23 @@ impl NotesApp {
         app.focus_handle.focus(window, cx);
 
         cx.spawn(async move |this, cx| {
-            let token = match secure_storage::load_token() {
+            let token = match load_token() {
                 Ok(Some(t)) => t,
                 Ok(None) => {
                     return;
                 }
                 Err(e) => {
                     eprintln!("Sync token load error: {}", e);
+                    return;
+                }
+            };
+            let passphrase = match load_passphrase() {
+                Ok(Some(p)) => p,
+                Ok(None) => {
+                    return;
+                }
+                Err(e) => {
+                    eprintln!("Sync passphrase load error: {}", e);
                     return;
                 }
             };
@@ -531,40 +531,13 @@ impl NotesApp {
             };
             this.update(cx, |this, cx| {
                 this.sync_config = Some(config.clone());
-                this.sync_token = Some(token.expose_secret().to_string());
+                this.sync_token = Some(token.clone());
+                this.sync_passphrase = Some(passphrase.clone());
                 this.sync_status = SyncStatus::Syncing;
                 cx.notify();
             }).ok();
 
-            let passphrase_opt = this.update(cx, |_this, cx| Self::get_passphrase_from_user(cx)).ok().flatten();
-            let passphrase = match passphrase_opt {
-                Some(p) => p,
-                None => {
-                    this.update(cx, |this, cx| {
-                        this.sync_status = SyncStatus::Error;
-                        this.status = "contraseña requerida".into();
-                        cx.notify();
-                    }).ok();
-                    return;
-                }
-            };
-
-            if !config.verify_passphrase(&passphrase).unwrap_or(false) {
-                this.update(cx, |this, cx| {
-                    this.sync_status = SyncStatus::Error;
-                    this.status = "contraseña incorrecta".into();
-                    cx.notify();
-                }).ok();
-                return;
-            }
-
-            let passphrase_for_pull = passphrase.clone();
-            this.update(cx, |this, cx| {
-                this.sync_passphrase = Some(passphrase);
-                cx.notify();
-            }).ok();
-
-            match pull_from_gist(&config, token.expose_secret(), &passphrase_for_pull).await {
+            match pull_from_gist(&config, token.expose_secret(), passphrase.expose_secret()).await {
                 Ok(remote) => {
                     this.update(cx, |this, cx| {
                         let mut next_id = this.next_id();
@@ -601,10 +574,6 @@ impl NotesApp {
         app
     }
 
-    fn get_passphrase_from_user(_cx: &mut Context<'_, Self>) -> Option<String> {
-        None
-    }
-
     fn sorted_ids(&self, query: &str) -> Vec<u64> {
         let q = query.to_lowercase();
         let mut v: Vec<&Note> = self
@@ -631,7 +600,7 @@ impl NotesApp {
                     || t.note.body.to_lowercase().contains(&q)
             })
             .collect();
-        v.sort_by(|a, b| b.deleted_at.cmp(&a.deleted_at));
+        v.sort_by_key(|a| std::cmp::Reverse(a.deleted_at));
         v.into_iter().map(|t| t.note.id).collect()
     }
 
@@ -645,6 +614,17 @@ impl NotesApp {
             + 1
     }
 
+    fn remove_sync(&mut self, _: &ConfigureSync, _window: &mut Window, cx: &mut Context<Self>) {
+        let _ = delete_token();
+        let _ = delete_passphrase();
+        let _ = delete_sync_config();
+        self.sync_config = None;
+        self.sync_token = None;
+        self.sync_passphrase = None;
+        self.sync_status = SyncStatus::Idle;
+        self.status = "sync desactivado".into();
+        cx.notify();
+    }
 
     fn persist(&mut self) -> Result<(), String> {
         match write_json(&self.notes_path, &self.notes) {
@@ -830,19 +810,6 @@ impl NotesApp {
         cx.notify();
     }
 
-    fn remove_sync(&mut self, _: &ConfigureSync, _window: &mut Window, cx: &mut Context<Self>) {
-        if let Err(e) = secure_storage::delete_token() {
-            self.status = format!("error eliminando sync: {}", e).into();
-        }
-        let _ = delete_sync_config();
-        self.sync_config = None;
-        self.sync_token = None;
-        self.sync_passphrase = None;
-        self.sync_status = SyncStatus::Idle;
-        self.status = "sync desactivado".into();
-        cx.notify();
-    }
-
     fn toggle_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.confirm = None;
         self.status = SharedString::default();
@@ -880,7 +847,7 @@ impl NotesApp {
             return;
         }
         self.notes.remove(pos);
-        if let Err(_) = self.persist() {
+        if self.persist().is_err() {
             self.notes.insert(pos, note);
             self.trash.pop();
             let _ = self.persist_trash();
@@ -911,7 +878,7 @@ impl NotesApp {
         }
         let note = restored.note.clone();
         self.notes.push(note);
-        if let Err(_) = self.persist() {
+        if self.persist().is_err() {
             self.notes.pop();
             self.trash.insert(pos, restored);
             let _ = self.persist_trash();
@@ -1405,8 +1372,7 @@ impl Render for NotesApp {
             let trash = self.trash.clone();
             let sync_setup_input = self.sync_setup_input.clone();
             let step = self.sync_setup_step;
-            let sync_token = self.sync_token.clone();
-            base.child(render_sync_setup(self, window, cx, notes, trash, sync_setup_input, step, sync_token))
+            base.child(render_sync_setup(self, window, cx, notes, trash, sync_setup_input, step))
         } else {
             base
         }
@@ -1421,7 +1387,6 @@ fn render_sync_setup(
     trash: Vec<Trashed>,
     sync_setup_input: Entity<InputState>,
     step: SyncSetupStep,
-    _sync_token: Option<String>,
 ) -> impl IntoElement {
     let token_step = v_flex()
         .gap_2()
@@ -1434,7 +1399,7 @@ fn render_sync_setup(
                 .child(
                     link("gh-classic", "→", "GitHub Settings → Tokens (classic)", "", 0x4ec9b0)
                         .on_click(cx.listener(|_, _, _, _| {
-                            let _ = open_url("https://github.com/settings/tokens");
+                            open_url("https://github.com/settings/tokens");
                         }))
                 )
                 .child(div().text_xs().text_color(rgb(DIM)).child(" con scope 'gist'"))
@@ -1447,7 +1412,7 @@ fn render_sync_setup(
                 .child(
                     link("gh-fine", "→", "GitHub Settings → Fine-grained tokens", "", 0x4ec9b0)
                         .on_click(cx.listener(|_, _, _, _| {
-                            let _ = open_url("https://github.com/settings/personal-access-tokens");
+                            open_url("https://github.com/settings/personal-access-tokens");
                         }))
                 )
                 .child(div().text_xs().text_color(rgb(DIM)).child(" (más seguros)"))
@@ -1481,29 +1446,22 @@ fn render_sync_setup(
                                 return;
                             }
                             this.sync_setup_input.update(cx, |s, cx| s.set_value("", window, cx));
-                            this.sync_setup_input.update(cx, |s, cx| s.set_placeholder("Contraseña para cifrar tus notas", window, cx));
+                            this.sync_setup_input.update(cx, |s, cx| s.set_placeholder("Contraseña para cifrar tus notas (mín 12 chars)", window, cx));
                             this.status = "validando token...".into();
                             cx.notify();
-                            let token_clone = token.clone();
+                            let token_secret = Arc::new(SecretString::new(token.clone()));
                             cx.spawn(async move |this, cx| {
-                                if let Err(e) = secure_storage::test_token(&token_clone).await {
+                                if let Err(e) = secure_storage::test_token(&token).await {
                                     this.update(cx, |this, cx| {
                                         this.status = format!("token inválido: {}", e).into();
                                         cx.notify();
                                     }).ok();
                                     return;
                                 }
-                                if let Err(e) = secure_storage::store_token(&token_clone) {
-                                    this.update(cx, |this, cx| {
-                                        this.status = format!("error guardando: {}", e).into();
-                                        cx.notify();
-                                    }).ok();
-                                    return;
-                                }
                                 this.update(cx, |this, cx| {
-                                    this.sync_token = Some(token_clone);
+                                    this.sync_token = Some(token_secret);
                                     this.sync_setup_step = SyncSetupStep::Passphrase;
-                                    this.status = "token guardado. Introduce contraseña de cifrado.".into();
+                                    this.status = "token válido. Introduce contraseña de cifrado.".into();
                                     cx.notify();
                                 }).ok();
                             }).detach();
@@ -1549,8 +1507,8 @@ fn render_sync_setup(
                                 cx.notify();
                                 return;
                             }
-                            if passphrase.len() < 8 {
-                                this.status = "contraseña muy corta (mín 8 chars)".into();
+                            if passphrase.chars().count() < 12 {
+                                this.status = "contraseña muy corta (mín 12 caracteres)".into();
                                 cx.notify();
                                 return;
                             }
@@ -1562,9 +1520,9 @@ fn render_sync_setup(
                                 return;
                             };
                             let token_clone = token.clone();
-                            let passphrase_clone = passphrase.clone();
+                            let passphrase_secret = Arc::new(SecretString::new(passphrase.clone()));
                             this.sync_setup_input.update(cx, |s, cx| s.set_value("", window, cx));
-                            this.status = "creando gist...".into();
+                            this.status = "buscando gist existente...".into();
                             cx.notify();
                             cx.spawn(async move |this, cx| {
                                 let data = CloudData {
@@ -1573,41 +1531,124 @@ fn render_sync_setup(
                                     version: 1,
                                     updated_at: chrono::Utc::now().to_rfc3339(),
                                 };
-                                match create_gist(&data, &token_clone, &passphrase_clone).await {
-                                    Ok(gist_id) => {
-                                        let mut cfg = SyncConfig::new();
-                                        cfg.gist_id = Some(gist_id.clone());
-                                        if let Err(e) = cfg.set_passphrase(&passphrase_clone) {
-                                            this.update(cx, |this, cx| {
-                                                this.status = format!("error: {}", e).into();
-                                                cx.notify();
-                                            }).ok();
-                                            return;
-                                        }
-                                        if let Err(e) = save_sync_config(&cfg) {
-                                            this.update(cx, |this, cx| {
-                                                this.status = format!("error guardando config: {}", e).into();
-                                                cx.notify();
-                                            }).ok();
-                                            return;
-                                        }
-                                        this.update(cx, |this, cx| {
-                                            this.sync_config = Some(cfg);
-                                            this.sync_passphrase = Some(passphrase_clone);
-                                            this.sync_status = SyncStatus::Synced;
-                                            this.show_sync_setup = false;
-                                            this.sync_setup_step = SyncSetupStep::Token;
-                                            this.status = "sync configurado".into();
-                                            cx.notify();
-                                        }).ok();
-                                    }
+                                let token_str = token_clone.expose_secret();
+                                let passphrase_str = passphrase_secret.expose_secret();
+
+                                // Buscar gist existente
+                                let existing_gist = match find_existing_gist(token_str).await {
+                                    Ok(Some(id)) => Some(id),
+                                    Ok(None) => None,
                                     Err(e) => {
                                         this.update(cx, |this, cx| {
-                                            this.status = format!("error: {}", e).into();
+                                            this.status = format!("error buscando gist: {}", e).into();
                                             cx.notify();
                                         }).ok();
+                                        return;
+                                    }
+                                };
+
+                                let mut cfg = SyncConfig::new();
+                                let gist_id;
+
+                                if let Some(existing_id) = existing_gist {
+                                    // Gist existe, intentar pull con la passphrase
+                                    cfg.gist_id = Some(existing_id.clone());
+                                    match pull_from_gist(&cfg, token_str, passphrase_str).await {
+                                        Ok(remote) => {
+                                            // Descifrado exitoso, hacer merge y push
+                                            this.update(cx, |this, cx| {
+                                                let mut next_id = this.next_id();
+                                                let (merged, conflicts) = merge(
+                                                    CloudData {
+                                                        notes: this.notes.clone(),
+                                                        trash: this.trash.clone(),
+                                                        version: 1,
+                                                        updated_at: chrono::Utc::now().to_rfc3339(),
+                                                    },
+                                                    remote,
+                                                    &mut || { let id = next_id; next_id += 1; id },
+                                                );
+                                                this.notes = merged.notes;
+                                                this.trash = merged.trash;
+                                                if !conflicts.is_empty() {
+                                                    this.sync_status = SyncStatus::Conflict;
+                                                } else {
+                                                    this.sync_status = SyncStatus::Synced;
+                                                }
+                                                cx.notify();
+                                            }).ok();
+
+                                            // Push merged data
+                                            if let Err(e) = push_to_gist(&cfg, &data, token_str, passphrase_str).await {
+                                                this.update(cx, |this, cx| {
+                                                    this.status = format!("error push: {}", e).into();
+                                                    cx.notify();
+                                                }).ok();
+                                                return;
+                                            }
+                                        }
+                                        Err(_) => {
+                                            // Fallo al descifrar - passphrase incorrecta
+                                            this.update(cx, |this, cx| {
+                                                this.status = "passphrase incorrecta o datos corruptos".into();
+                                                cx.notify();
+                                            }).ok();
+                                            return;
+                                        }
+                                    }
+                                } else {
+                                    // No hay gist existente, crear uno nuevo
+                                    this.update(cx, |this, cx| {
+                                        this.status = "creando gist...".into();
+                                        cx.notify();
+                                    }).ok();
+                                    match create_gist(&data, token_str, passphrase_str).await {
+                                        Ok(id) => {
+                                            gist_id = id;
+                                            cfg.gist_id = Some(gist_id.clone());
+                                        }
+                                        Err(e) => {
+                                            this.update(cx, |this, cx| {
+                                                this.status = format!("error creando gist: {}", e).into();
+                                                cx.notify();
+                                            }).ok();
+                                            return;
+                                        }
                                     }
                                 }
+
+                                // Solo si todo tuvo éxito: guardar token, passphrase y config
+                                if let Err(e) = store_token(token_str) {
+                                    this.update(cx, |this, cx| {
+                                        this.status = format!("error guardando token: {}", e).into();
+                                        cx.notify();
+                                    }).ok();
+                                    return;
+                                }
+                                if let Err(e) = store_passphrase(passphrase_str) {
+                                    this.update(cx, |this, cx| {
+                                        this.status = format!("error guardando passphrase: {}", e).into();
+                                        cx.notify();
+                                    }).ok();
+                                    return;
+                                }
+                                if let Err(e) = save_sync_config(&cfg) {
+                                    this.update(cx, |this, cx| {
+                                        this.status = format!("error guardando config: {}", e).into();
+                                        cx.notify();
+                                    }).ok();
+                                    return;
+                                }
+
+                                this.update(cx, |this, cx| {
+                                    this.sync_config = Some(cfg);
+                                    this.sync_passphrase = Some(passphrase_secret);
+                                    this.sync_status = SyncStatus::Synced;
+                                    this.show_sync_setup = false;
+                                    this.sync_setup_step = SyncSetupStep::Token;
+                                    this.status = "sync configurado".into();
+                                    cx.notify();
+                                }).ok();
                             }).detach();
                         })),
                 ),

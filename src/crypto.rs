@@ -1,5 +1,5 @@
 use aes_gcm::{
-    aead::{Aead, AeadCore, KeyInit, OsRng},
+    aead::{Aead, AeadCore, KeyInit, OsRng, Payload},
     Aes256Gcm, Nonce,
 };
 use argon2::{
@@ -8,16 +8,15 @@ use argon2::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const KDF_SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
 const TAG_LEN: usize = 16;
 const KEY_LEN: usize = 32;
-const MAX_NOTE_SIZE: usize = 1_048_576;
+const MAX_PAYLOAD: usize = 10_485_760;
+const AAD: &[u8] = b"gpui-notes-v1";
 
-#[derive(Clone)]
 pub struct SecretString {
     inner: String,
 }
@@ -28,15 +27,11 @@ impl Zeroize for SecretString {
     }
 }
 
-impl zeroize::ZeroizeOnDrop for SecretString {}
+impl ZeroizeOnDrop for SecretString {}
 
 impl SecretString {
     pub fn new(s: String) -> Self {
         Self { inner: s }
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.inner
     }
 
     pub fn expose_secret(&self) -> &str {
@@ -58,35 +53,14 @@ impl AsRef<str> for SecretString {
 
 impl std::fmt::Debug for SecretString {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SecretString")
-            .field("len", &self.inner.len())
-            .finish()
+        f.write_str("SecretString(*** )")
     }
 }
-
-impl Serialize for SecretString {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str("***REDACTED***")
-    }
-}
-
-impl<'de> Deserialize<'de> for SecretString {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        Ok(SecretString::new(s))
-    }
-}
-
-pub type SharedSecret = Arc<SecretString>;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct EncryptedEnvelope {
+    pub v: u8,
+    pub kdf: String,
     pub kdf_salt: String,
     pub nonce: String,
     pub ciphertext: String,
@@ -94,8 +68,8 @@ pub struct EncryptedEnvelope {
 
 impl EncryptedEnvelope {
     pub fn encrypt(data: &[u8], passphrase: &str) -> Result<Self, String> {
-        if data.len() > MAX_NOTE_SIZE {
-            return Err(format!("Data exceeds maximum size of {} bytes", MAX_NOTE_SIZE));
+        if data.len() > MAX_PAYLOAD {
+            return Err(format!("Data exceeds maximum size of {} bytes", MAX_PAYLOAD));
         }
 
         let mut salt = [0u8; KDF_SALT_LEN];
@@ -107,25 +81,34 @@ impl EncryptedEnvelope {
             argon2::Params::new(65536, 3, 1, Some(KEY_LEN)).map_err(|e| e.to_string())?,
         );
 
-        let mut key = [0u8; KEY_LEN];
+        let mut key = Zeroizing::new([0u8; KEY_LEN]);
         argon2
-            .hash_password_into(passphrase.as_bytes(), &salt, &mut key)
+            .hash_password_into(passphrase.as_bytes(), &salt, &mut *key)
             .map_err(|e| e.to_string())?;
 
-        let cipher = Aes256Gcm::new(&key.into());
+        let cipher = Aes256Gcm::new((&*key).into());
         let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
         let ciphertext = cipher
-            .encrypt(&nonce, data)
+            .encrypt(&nonce, Payload { msg: data, aad: AAD })
             .map_err(|e| format!("Encryption failed: {}", e))?;
 
         Ok(EncryptedEnvelope {
-            kdf_salt: STANDARD.encode(&salt),
+            v: 1,
+            kdf: "argon2id".to_string(),
+            kdf_salt: STANDARD.encode(salt),
             nonce: STANDARD.encode(nonce.as_slice()),
             ciphertext: STANDARD.encode(&ciphertext),
         })
     }
 
     pub fn decrypt(&self, passphrase: &str) -> Result<Vec<u8>, String> {
+        if self.v != 1 {
+            return Err(format!("Unsupported envelope version: {}", self.v));
+        }
+        if self.kdf != "argon2id" {
+            return Err(format!("Unsupported KDF: {}", self.kdf));
+        }
+
         let salt = STANDARD.decode(&self.kdf_salt).map_err(|e| e.to_string())?;
         if salt.len() != KDF_SALT_LEN {
             return Err("Invalid salt length".to_string());
@@ -137,12 +120,12 @@ impl EncryptedEnvelope {
             argon2::Params::new(65536, 3, 1, Some(KEY_LEN)).map_err(|e| e.to_string())?,
         );
 
-        let mut key = [0u8; KEY_LEN];
+        let mut key = Zeroizing::new([0u8; KEY_LEN]);
         argon2
-            .hash_password_into(passphrase.as_bytes(), &salt, &mut key)
+            .hash_password_into(passphrase.as_bytes(), &salt, &mut *key)
             .map_err(|e| e.to_string())?;
 
-        let cipher = Aes256Gcm::new(&key.into());
+        let cipher = Aes256Gcm::new((&*key).into());
         let nonce = STANDARD.decode(&self.nonce).map_err(|e| e.to_string())?;
         if nonce.len() != NONCE_LEN {
             return Err("Invalid nonce length".to_string());
@@ -155,28 +138,15 @@ impl EncryptedEnvelope {
         }
 
         let plaintext = cipher
-            .decrypt(nonce, ciphertext.as_ref())
+            .decrypt(nonce, Payload { msg: ciphertext.as_ref(), aad: AAD })
             .map_err(|e| format!("Decryption failed: {}", e))?;
 
-        if plaintext.len() > MAX_NOTE_SIZE {
+        if plaintext.len() > MAX_PAYLOAD {
             return Err("Decrypted data exceeds maximum size".to_string());
         }
 
         Ok(plaintext)
     }
-}
-
-pub fn derive_key(passphrase: &str, salt: &[u8]) -> Result<[u8; KEY_LEN], String> {
-    let argon2 = Argon2::new(
-        argon2::Algorithm::Argon2id,
-        argon2::Version::V0x13,
-        argon2::Params::new(65536, 3, 1, Some(KEY_LEN)).map_err(|e| e.to_string())?,
-    );
-    let mut key = [0u8; KEY_LEN];
-    argon2
-        .hash_password_into(passphrase.as_bytes(), salt, &mut key)
-        .map_err(|e| e.to_string())?;
-    Ok(key)
 }
 
 #[cfg(test)]
@@ -222,7 +192,7 @@ mod tests {
 
     #[test]
     fn test_oversized_data_fails() {
-        let data = vec![b'x'; MAX_NOTE_SIZE + 1];
+        let data = vec![b'x'; MAX_PAYLOAD + 1];
         let passphrase = "pass";
         let result = EncryptedEnvelope::encrypt(&data, passphrase);
         assert!(result.is_err());
@@ -231,15 +201,85 @@ mod tests {
     #[test]
     fn test_secret_string_zeroize() {
         let mut secret = SecretString::new("sensitive".to_string());
-        assert_eq!(secret.as_str(), "sensitive");
+        assert_eq!(secret.expose_secret(), "sensitive");
         secret.zeroize();
-        assert_eq!(secret.as_str(), "");
+        assert_eq!(secret.expose_secret(), "");
     }
 
     #[test]
-    fn test_shared_secret() {
-        let secret = SharedSecret::new(SecretString::new("shared".to_string()));
-        let cloned = secret.clone();
-        assert_eq!(secret.as_str(), cloned.as_str());
+    fn test_two_encryptions_different_salt_nonce_ciphertext() {
+        let data = b"Same data, same passphrase";
+        let passphrase = "test-passphrase-123";
+
+        let env1 = EncryptedEnvelope::encrypt(data, passphrase).unwrap();
+        let env2 = EncryptedEnvelope::encrypt(data, passphrase).unwrap();
+
+        assert_ne!(env1.kdf_salt, env2.kdf_salt, "Salt should differ");
+        assert_ne!(env1.nonce, env2.nonce, "Nonce should differ");
+        assert_ne!(env1.ciphertext, env2.ciphertext, "Ciphertext should differ");
+
+        let dec1 = env1.decrypt(passphrase).unwrap();
+        let dec2 = env2.decrypt(passphrase).unwrap();
+        assert_eq!(dec1, data);
+        assert_eq!(dec2, data);
+    }
+
+    #[test]
+    fn test_corrupted_ciphertext_fails() {
+        let data = b"Secret data";
+        let passphrase = "test-passphrase-123";
+        let mut envelope = EncryptedEnvelope::encrypt(data, passphrase).unwrap();
+
+        let mut ct = STANDARD.decode(&envelope.ciphertext).unwrap();
+        ct[0] ^= 0xFF;
+        envelope.ciphertext = STANDARD.encode(&ct);
+
+        let result = envelope.decrypt(passphrase);
+        assert!(result.is_err(), "Decryption should fail with corrupted ciphertext");
+    }
+
+    #[test]
+    fn test_wrong_aad_fails() {
+        let data = b"Secret data";
+        let passphrase = "test-passphrase-123";
+        let envelope = EncryptedEnvelope::encrypt(data, passphrase).unwrap();
+
+        let ciphertext = STANDARD.decode(&envelope.ciphertext).unwrap();
+        let nonce = STANDARD.decode(&envelope.nonce).unwrap();
+        let salt = STANDARD.decode(&envelope.kdf_salt).unwrap();
+
+        let argon2 = Argon2::new(
+            argon2::Algorithm::Argon2id,
+            argon2::Version::V0x13,
+            argon2::Params::new(65536, 3, 1, Some(KEY_LEN)).unwrap(),
+        );
+        let mut key = [0u8; KEY_LEN];
+        argon2.hash_password_into(passphrase.as_bytes(), &salt, &mut key).unwrap();
+
+        let cipher = Aes256Gcm::new(&key.into());
+        let nonce = Nonce::from_slice(&nonce);
+        let result = cipher.decrypt(nonce, Payload { msg: ciphertext.as_ref(), aad: b"wrong-aad" });
+        assert!(result.is_err(), "Decryption should fail with wrong AAD");
+    }
+
+    #[test]
+    fn test_wrong_version_fails() {
+        let data = b"Secret data";
+        let passphrase = "test-passphrase-123";
+        let mut envelope = EncryptedEnvelope::encrypt(data, passphrase).unwrap();
+        envelope.v = 2;
+
+        let result = envelope.decrypt(passphrase);
+        assert!(result.is_err(), "Decryption should fail with wrong version");
+        assert!(result.unwrap_err().contains("Unsupported envelope version"));
+    }
+
+    #[test]
+    fn test_2mb_payload_works() {
+        let data = vec![b'x'; 2_000_000];
+        let passphrase = "test-passphrase-123";
+        let envelope = EncryptedEnvelope::encrypt(&data, passphrase).unwrap();
+        let decrypted = envelope.decrypt(passphrase).unwrap();
+        assert_eq!(decrypted, data);
     }
 }
