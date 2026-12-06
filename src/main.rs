@@ -1,4 +1,3 @@
-// Evita abrir una consola en Windows al ejecutar la app en modo release.
 #![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
 
 use std::{borrow::Cow, fs, path::PathBuf, time::Duration};
@@ -13,27 +12,28 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-actions!(notes, [NewNote, FocusSearch]);
+actions!(notes, [NewNote, FocusSearch, ToggleTrash, DeleteNote]);
 
-// ───────────────────────────── Estilo (TUI oscuro) ─────────────────────────────
+const TRASH_DAYS: i64 = 30;
+
+
 
 const FONT: &str = "JetBrains Mono";
 
-const BG: u32 = 0x141414; // fondo
-const BORDER: u32 = 0x2c2c2c; // bordes de los paneles
-const FG: u32 = 0xe8e8e8; // valores / texto principal
-const MID: u32 = 0xa6a6a6; // texto secundario
-const DIM: u32 = 0x6e6e6e; // etiquetas
-const SEL_BG: u32 = 0x1d1d1d; // fila seleccionada / hover
+const BG: u32 = 0x141414;
+const BORDER: u32 = 0x2c2c2c; 
+const FG: u32 = 0xe8e8e8;
+const MID: u32 = 0xa6a6a6; 
+const DIM: u32 = 0x6e6e6e;
+const SEL_BG: u32 = 0x1d1d1d;
 const DANGER: u32 = 0xe0786c;
 
 fn col(hex: u32) -> Hsla {
     rgb(hex).into()
 }
 
-/// Etiqueta que se incrusta en el borde superior de un panel.
 fn label(title: impl Into<SharedString>) -> Div {
     div()
         .absolute()
@@ -46,7 +46,6 @@ fn label(title: impl Into<SharedString>) -> Div {
         .child(title.into())
 }
 
-/// Panel con borde fino y una etiqueta personalizada.
 fn panel_labeled(label: Div) -> Div {
     div()
         .relative()
@@ -55,16 +54,14 @@ fn panel_labeled(label: Div) -> Div {
         .child(label)
 }
 
-/// Panel con borde fino y el título "incrustado" en el borde superior.
 fn panel(title: impl Into<SharedString>) -> Div {
     panel_labeled(label(title))
 }
 
-/// Enlace de texto: "+ nueva nota   ctrl+n"
 fn link(
     id: &'static str,
     glyph: &'static str,
-    label: &'static str,
+    text: impl Into<SharedString>,
     hint: &'static str,
     color: u32,
 ) -> Stateful<Div> {
@@ -77,22 +74,70 @@ fn link(
         .text_color(rgb(color))
         .hover(|s| s.text_color(rgb(FG)))
         .child(glyph)
-        .child(label)
+        .child(text.into())
         .when(!hint.is_empty(), |d| {
             d.child(div().text_xs().text_color(rgb(DIM)).child(hint))
         })
 }
 
-/// Línea de estadística: etiqueta tenue + valor brillante.
-fn stat(label: &'static str, value: impl Into<SharedString>) -> Div {
+fn stat(name: &'static str, value: impl Into<SharedString>) -> Div {
     h_flex()
         .gap_2()
-        .child(div().text_color(rgb(DIM)).child(label))
-        .child(div().text_color(rgb(FG)).child(value.into()))
+        .min_w_0()
+        .overflow_hidden()
+        .child(div().flex_none().text_color(rgb(DIM)).child(name))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_color(rgb(FG))
+                .child(value.into()),
+        )
+}
+
+fn list_item(
+    key: &'static str,
+    id: u64,
+    active: bool,
+    title: String,
+    sub: String,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id((key, id))
+        .flex()
+        .gap_2()
+        .px_3()
+        .py_2()
+        .cursor_pointer()
+        .when(active, |d| d.bg(rgb(SEL_BG)))
+        .hover(|d| d.bg(rgb(SEL_BG)))
+        .on_click(on_click)
+        .child(
+            div()
+                .w(px(12.))
+                .flex_none()
+                .text_color(rgb(FG))
+                .child(if active { ">" } else { "" }),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .gap_0p5()
+                .child(
+                    div()
+                        .truncate()
+                        .text_color(rgb(if active { FG } else { MID }))
+                        .child(title),
+                )
+                .child(div().truncate().text_xs().text_color(rgb(DIM)).child(sub)),
+        )
+        .into_any_element()
 }
 
 fn apply_theme(cx: &mut App) {
-    // Primero el modo (carga el tema oscuro) y después nuestros colores.
     Theme::change(ThemeMode::Dark, None, cx);
     Theme::update(cx, |t| {
         t.font_family = FONT.into();
@@ -142,7 +187,6 @@ fn apply_theme(cx: &mut App) {
     });
 }
 
-// ───────────────────────────── Fechas en español ─────────────────────────────
 
 const DIAS: [&str; 7] = [
     "lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo",
@@ -169,43 +213,78 @@ fn fmt_date(secs: i64) -> String {
         .unwrap_or_default()
 }
 
-// ───────────────────────────── Modelo ─────────────────────────────
 
 #[derive(Serialize, Deserialize, Clone)]
 struct Note {
-    /// 0 = nota creada por la versión TUI (sin id); se le asigna uno al cargar.
     #[serde(default)]
     id: u64,
     title: String,
     body: String,
-    /// Segundos desde epoch (UTC)
     updated: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct Trashed {
+    #[serde(flatten)]
+    note: Note,
+    deleted_at: i64,
 }
 
 fn now() -> i64 {
     Local::now().timestamp()
 }
 
-/// Mismo archivo que usa la versión TUI, así comparten las notas.
-fn data_path() -> PathBuf {
+fn days_left(deleted_at: i64) -> i64 {
+    (TRASH_DAYS - (now() - deleted_at) / 86_400).max(0)
+}
+
+fn shown_title(title: &str) -> String {
+    if title.trim().is_empty() {
+        "sin título".to_string()
+    } else {
+        title.to_string()
+    }
+}
+
+fn data_dir() -> PathBuf {
     let mut p = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
     p.push("tui-notes");
-    p.push("notes.json");
     p
 }
 
-fn load_notes(path: &PathBuf) -> Vec<Note> {
+fn notes_path() -> PathBuf {
+    data_dir().join("notes.json")
+}
+
+fn trash_path() -> PathBuf {
+    data_dir().join("trash.json")
+}
+
+fn load_json<T: DeserializeOwned>(path: &PathBuf) -> Vec<T> {
     let Ok(raw) = fs::read_to_string(path) else {
         return Vec::new();
     };
-    let mut notes: Vec<Note> = match serde_json::from_str(&raw) {
-        Ok(n) => n,
+    match serde_json::from_str(&raw) {
+        Ok(items) => items,
         Err(_) => {
-            // Archivo corrupto: lo respaldamos para no pisarlo al guardar.
             let _ = fs::rename(path, path.with_extension("json.bak"));
-            return Vec::new();
+            Vec::new()
         }
-    };
+    }
+}
+
+fn write_json<T: Serialize>(path: &PathBuf, items: &[T]) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let text = serde_json::to_string_pretty(items).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+fn load_notes(path: &PathBuf) -> Vec<Note> {
+    let mut notes: Vec<Note> = load_json(path);
     let mut next = notes.iter().map(|n| n.id).max().unwrap_or(0) + 1;
     for n in notes.iter_mut().filter(|n| n.id == 0) {
         n.id = next;
@@ -214,13 +293,28 @@ fn load_notes(path: &PathBuf) -> Vec<Note> {
     notes
 }
 
-// ───────────────────────────── Vista ─────────────────────────────
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Notes,
+    Trash,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Confirm {
+    DeleteForever,
+    EmptyTrash,
+}
 
 struct NotesApp {
     notes: Vec<Note>,
+    trash: Vec<Trashed>,
     selected: Option<u64>,
-    path: PathBuf,
-    confirm_delete: bool,
+    selected_trash: Option<u64>,
+    view: View,
+    confirm: Option<Confirm>,
+    notes_path: PathBuf,
+    trash_path: PathBuf,
     status: SharedString,
 
     focus_handle: FocusHandle,
@@ -232,21 +326,21 @@ struct NotesApp {
 
 impl NotesApp {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let path = data_path();
-        let notes = load_notes(&path);
+        let notes_path = notes_path();
+        let trash_path = trash_path();
+        let notes = load_notes(&notes_path);
+        let trash: Vec<Trashed> = load_json(&trash_path);
 
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("buscar…"));
         let title = cx.new(|cx| InputState::new(window, cx).placeholder("título"));
         let body = cx.new(|cx| TextareaState::new(window, cx).placeholder("escribe tu nota…"));
 
         let subs = vec![
-            // Buscar: solo hay que repintar la lista.
             cx.subscribe_in(&search, window, |_, _, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Change) {
                     cx.notify();
                 }
             }),
-            // Título / cuerpo: autoguardado.
             cx.subscribe_in(&title, window, |this, _, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Change) {
                     this.on_edited(cx);
@@ -259,7 +353,6 @@ impl NotesApp {
             }),
         ];
 
-        // Reloj: repinta cada segundo.
         cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_secs(1)).await;
             if this.update(cx, |_, cx| cx.notify()).is_err() {
@@ -270,9 +363,13 @@ impl NotesApp {
 
         let mut app = Self {
             notes,
+            trash,
             selected: None,
-            path,
-            confirm_delete: false,
+            selected_trash: None,
+            view: View::Notes,
+            confirm: None,
+            notes_path,
+            trash_path,
             status: SharedString::default(),
             focus_handle: cx.focus_handle(),
             search,
@@ -280,6 +377,7 @@ impl NotesApp {
             body,
             _subs: subs,
         };
+        app.purge_expired();
         if let Some(first) = app.sorted_ids("").first().copied() {
             app.select(first, window, cx);
         }
@@ -287,7 +385,6 @@ impl NotesApp {
         app
     }
 
-    /// Ids de las notas visibles, de la más reciente a la más antigua.
     fn sorted_ids(&self, query: &str) -> Vec<u64> {
         let q = query.to_lowercase();
         let mut v: Vec<&Note> = self
@@ -303,26 +400,71 @@ impl NotesApp {
         v.into_iter().map(|n| n.id).collect()
     }
 
-    fn persist(&mut self) {
-        if let Some(dir) = self.path.parent() {
-            let _ = fs::create_dir_all(dir);
-        }
-        let result = serde_json::to_string_pretty(&self.notes)
-            .map_err(|e| e.to_string())
-            .and_then(|s| fs::write(&self.path, s).map_err(|e| e.to_string()));
-        self.status = match result {
-            Ok(()) => "guardado".into(),
-            Err(e) => format!("error: {e}").into(),
-        };
+    fn sorted_trash_ids(&self, query: &str) -> Vec<u64> {
+        let q = query.to_lowercase();
+        let mut v: Vec<&Trashed> = self
+            .trash
+            .iter()
+            .filter(|t| {
+                q.is_empty()
+                    || t.note.title.to_lowercase().contains(&q)
+                    || t.note.body.to_lowercase().contains(&q)
+            })
+            .collect();
+        v.sort_by(|a, b| b.deleted_at.cmp(&a.deleted_at));
+        v.into_iter().map(|t| t.note.id).collect()
     }
+
+    fn next_id(&self) -> u64 {
+        self.notes
+            .iter()
+            .map(|n| n.id)
+            .chain(self.trash.iter().map(|t| t.note.id))
+            .max()
+            .unwrap_or(0)
+            + 1
+    }
+
+
+    fn persist(&mut self) -> Result<(), String> {
+        match write_json(&self.notes_path, &self.notes) {
+            Ok(()) => {
+                self.status = "guardado".into();
+                Ok(())
+            }
+            Err(e) => {
+                let err = format!("error: {e}");
+                self.status = err.clone().into();
+                Err(err)
+            }
+        }
+    }
+
+    fn persist_trash(&mut self) -> bool {
+        match write_json(&self.trash_path, &self.trash) {
+            Ok(()) => true,
+            Err(e) => {
+                self.status = format!("error: {e}").into();
+                false
+            }
+        }
+    }
+    fn purge_expired(&mut self) {
+        let limit = now() - TRASH_DAYS * 86_400;
+        let before = self.trash.len();
+        self.trash.retain(|t| t.deleted_at > limit);
+        if self.trash.len() != before {
+            self.persist_trash();
+        }
+    }
+
 
     fn select(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(note) = self.notes.iter().find(|n| n.id == id).cloned() else {
             return;
         };
         self.selected = Some(id);
-        self.confirm_delete = false;
-        // set_value no emite Change, así que no dispara el autoguardado.
+        self.confirm = None;
         self.title
             .update(cx, |s, cx| s.set_value(note.title.clone(), window, cx));
         self.body
@@ -330,7 +472,17 @@ impl NotesApp {
         cx.notify();
     }
 
-    /// Se llama cuando el usuario escribe en el título o en el cuerpo.
+    fn select_trash(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.selected_trash = Some(id);
+        self.confirm = None;
+        cx.notify();
+    }
+
+    fn select_first_trash(&mut self, cx: &mut Context<Self>) {
+        let q = self.search.read(cx).value().to_string();
+        self.selected_trash = self.sorted_trash_ids(&q).first().copied();
+    }
+
     fn on_edited(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.selected else { return };
         let title = self.title.read(cx).value().to_string();
@@ -340,7 +492,7 @@ impl NotesApp {
                 n.title = title;
                 n.body = body;
                 n.updated = now();
-                self.persist();
+                let _ = self.persist();
             }
         }
         cx.notify();
@@ -351,16 +503,17 @@ impl NotesApp {
     }
 
     fn create_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Limpiamos la búsqueda para que la nota nueva sea visible.
+        self.view = View::Notes;
+        self.confirm = None;
         self.search.update(cx, |s, cx| s.set_value("", window, cx));
-        let id = self.notes.iter().map(|n| n.id).max().unwrap_or(0) + 1;
+        let id = self.next_id();
         self.notes.push(Note {
             id,
             title: String::new(),
             body: String::new(),
             updated: now(),
         });
-        self.persist();
+        let _ = self.persist();
         self.select(id, window, cx);
         self.title.update(cx, |s, cx| s.focus(window, cx));
     }
@@ -369,11 +522,69 @@ impl NotesApp {
         self.search.update(cx, |s, cx| s.focus(window, cx));
     }
 
-    fn delete_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_trash(&mut self, _: &ToggleTrash, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_view(window, cx);
+    }
+
+    fn delete_note(&mut self, _: &DeleteNote, window: &mut Window, cx: &mut Context<Self>) {
+        match self.view {
+            View::Notes => self.trash_selected(window, cx),
+            View::Trash => {
+                if self.confirm.is_none() {
+                    self.confirm = Some(Confirm::DeleteForever);
+                    cx.notify();
+                } else if matches!(self.confirm, Some(Confirm::DeleteForever)) {
+                    self.delete_forever(cx);
+                }
+            }
+        }
+    }
+
+    fn toggle_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm = None;
+        self.status = SharedString::default();
+        match self.view {
+            View::Notes => {
+                self.purge_expired();
+                self.view = View::Trash;
+                self.select_first_trash(cx);
+            }
+            View::Trash => {
+                self.view = View::Notes;
+                let current = self
+                    .selected
+                    .filter(|id| self.notes.iter().any(|n| n.id == *id));
+                let q = self.search.read(cx).value().to_string();
+                if let Some(id) = current.or_else(|| self.sorted_ids(&q).first().copied()) {
+                    self.select(id, window, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+    fn trash_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.selected else { return };
-        self.notes.retain(|n| n.id != id);
-        self.persist();
-        self.confirm_delete = false;
+        let Some(pos) = self.notes.iter().position(|n| n.id == id) else {
+            return;
+        };
+        let note = self.notes[pos].clone();
+        self.trash.push(Trashed {
+            note: note.clone(),
+            deleted_at: now(),
+        });
+        if !self.persist_trash() {
+            self.trash.pop();
+            return;
+        }
+        self.notes.remove(pos);
+        if let Err(_) = self.persist() {
+            // Rollback: put note back, remove from trash
+            self.notes.insert(pos, note);
+            self.trash.pop();
+            let _ = self.persist_trash();
+            return;
+        }
+
         self.selected = None;
         let q = self.search.read(cx).value().to_string();
         match self.sorted_ids(&q).first().copied() {
@@ -381,129 +592,130 @@ impl NotesApp {
             None => {
                 self.title.update(cx, |s, cx| s.set_value("", window, cx));
                 self.body.update(cx, |s, cx| s.set_value("", window, cx));
-                cx.notify();
             }
         }
-        self.status = "nota eliminada".into();
+        self.status = "en papelera".into();
+        cx.notify();
     }
-}
 
-impl Render for NotesApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let query = self.search.read(cx).value().to_string();
-        let ids = self.sorted_ids(&query);
+    fn restore_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.selected_trash else { return };
+        let Some(pos) = self.trash.iter().position(|t| t.note.id == id) else {
+            return;
+        };
+        let mut restored = self.trash.remove(pos);
+        if self.notes.iter().any(|n| n.id == restored.note.id) {
+            restored.note.id = self.next_id();
+        }
+        let note = restored.note.clone();
+        self.notes.push(note);
+        if let Err(_) = self.persist() {
+            // Rollback: remove from notes, put back in trash
+            self.notes.pop();
+            self.trash.insert(pos, restored);
+            let _ = self.persist_trash();
+            return;
+        }
+        let _ = self.persist_trash();
 
-        // ── panel "~": reloj + fecha ──
-        let datetime = panel_labeled(label("~").top(px(-12.)).text_size(px(16.)).text_color(rgb(FG)))
-            .px_5()
-            .py_4()
-            .child(
-            v_flex()
-                .gap_1()
-                .child(
-                    div()
-                        .text_size(px(42.))
-                        .text_color(rgb(FG))
-                        .child(Local::now().format("%H:%M:%S").to_string()),
-                )
-                .child(div().text_size(px(17.)).text_color(rgb(DIM)).child(long_date())),
-        );
+        self.select_first_trash(cx);
+        self.confirm = None;
+        self.status = "restaurada".into();
+        cx.notify();
+    }
 
-        // ── panel "buscar" ──
-        let search = panel("buscar")
-            .px_1()
-            .py_2()
-            .child(Input::new(&self.search).appearance(false).bordered(false));
+    fn delete_forever(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.selected_trash else { return };
+        self.trash.retain(|t| t.note.id != id);
+        self.persist_trash();
+        self.select_first_trash(cx);
+        self.confirm = None;
+        self.status = "eliminada".into();
+        cx.notify();
+    }
 
-        // ── panel "notas (n)": lista ──
-        let items: Vec<AnyElement> = ids
-            .iter()
+    fn empty_trash(&mut self, cx: &mut Context<Self>) {
+        self.trash.clear();
+        self.persist_trash();
+        self.selected_trash = None;
+        self.confirm = None;
+        self.status = "vaciada".into();
+        cx.notify();
+    }
+
+    fn note_items(&self, ids: &[u64], cx: &mut Context<Self>) -> Vec<AnyElement> {
+        ids.iter()
             .filter_map(|id| self.notes.iter().find(|n| n.id == *id))
             .map(|n| {
                 let id = n.id;
-                let active = self.selected == Some(id);
                 let preview = n.body.lines().next().unwrap_or("").to_string();
-                let shown_title = if n.title.trim().is_empty() {
-                    "sin título".to_string()
-                } else {
-                    n.title.clone()
-                };
-                div()
-                    .id(("note", id))
-                    .flex()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .cursor_pointer()
-                    .when(active, |d| d.bg(rgb(SEL_BG)))
-                    .hover(|d| d.bg(rgb(SEL_BG)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select(id, window, cx);
-                    }))
-                    .child(
-                        div()
-                            .w(px(12.))
-                            .flex_none()
-                            .text_color(rgb(FG))
-                            .child(if active { ">" } else { "" }),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_color(rgb(if active { FG } else { MID }))
-                                    .child(shown_title),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(rgb(DIM))
-                                    .child(format!("{}  {}", fmt_date(n.updated), preview)),
-                            ),
-                    )
-                    .into_any_element()
+                list_item(
+                    "note",
+                    id,
+                    self.selected == Some(id),
+                    shown_title(&n.title),
+                    format!("{}  {}", fmt_date(n.updated), preview),
+                    cx.listener(move |this, _, window, cx| this.select(id, window, cx)),
+                )
             })
-            .collect();
+            .collect()
+    }
 
-        let count = items.len();
-        let list = panel(format!("notas ({count})"))
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .py_2()
-            .child(
-                div()
-                    .id("notes-list")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .children(items)
-                    .when(count == 0, |d| {
-                        d.child(div().px_4().text_color(rgb(DIM)).child("sin notas"))
-                    }),
-            );
+    fn trash_items(&self, ids: &[u64], cx: &mut Context<Self>) -> Vec<AnyElement> {
+        ids.iter()
+            .filter_map(|id| self.trash.iter().find(|t| t.note.id == *id))
+            .map(|t| {
+                let id = t.note.id;
+                list_item(
+                    "trash",
+                    id,
+                    self.selected_trash == Some(id),
+                    shown_title(&t.note.title),
+                    format!("{}  quedan {}d", fmt_date(t.deleted_at), days_left(t.deleted_at)),
+                    cx.listener(move |this, _, _, cx| this.select_trash(id, cx)),
+                )
+            })
+            .collect()
+    }
+    fn confirm_links(&self, question: String, yes: &'static str, cx: &mut Context<Self>) -> Div {
+        h_flex()
+            .flex_wrap()
+            .gap_x_6()
+            .gap_y_1()
+            .items_center()
+            .child(div().text_color(rgb(DANGER)).child(question))
+            .child(link("confirm", "!", yes, "", DANGER).on_click(cx.listener(
+                |this, _, _, cx| match this.confirm {
+                    Some(Confirm::DeleteForever) => this.delete_forever(cx),
+                    Some(Confirm::EmptyTrash) => this.empty_trash(cx),
+                    None => {}
+                },
+            )))
+            .child(link("cancel", "<", "cancelar", "", MID).on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.confirm = None;
+                    cx.notify();
+                },
+            )))
+    }
 
-        let left = v_flex()
-            .w(px(360.))
-            .flex_none()
-            .gap_4()
-            .child(datetime)
-            .child(search)
-            .child(list);
+    fn trash_link(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        link(
+            "trash",
+            "#",
+            format!("papelera ({})", self.trash.len()),
+            "ctrl+t",
+            MID,
+        )
+        .on_click(cx.listener(|this, _, window, cx| this.toggle_view(window, cx)))
+    }
 
-        // ── columna derecha: editor ──
+    fn editor_view(&self, cx: &mut Context<Self>) -> Div {
         let selected_note = self
             .selected
             .and_then(|id| self.notes.iter().find(|n| n.id == id));
 
-        let right = match selected_note {
+        match selected_note {
             Some(n) => {
                 let words = n.body.split_whitespace().count();
                 let chars = n.body.chars().count();
@@ -548,44 +760,170 @@ impl Render for NotesApp {
                         ),
                     );
 
-                let actions = if self.confirm_delete {
+                let actions = h_flex()
+                    .flex_wrap()
+                    .gap_x_6()
+                    .gap_y_1()
+                    .items_center()
+                    .child(
+                        link("new", "+", "nueva nota", "ctrl+n", MID).on_click(cx.listener(
+                            |this, _, window, cx| this.create_note(window, cx),
+                        )),
+                    )
+                    .child(
+                        link("find", "/", "buscar", "ctrl+f", MID).on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.search.update(cx, |s, cx| s.focus(window, cx));
+                            },
+                        )),
+                    )
+                    .child(link("delete", "x", "borrar", "supr", MID).on_click(cx.listener(
+                        |this, _, window, cx| this.trash_selected(window, cx),
+                    )))
+                    .child(self.trash_link(cx));
+                let actions_panel = panel("acciones").px_4().py_3().child(actions);
+
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_4()
+                    .child(div().flex().gap_4().child(title_panel).child(stats_panel))
+                    .child(body_panel)
+                    .child(actions_panel)
+            }
+            None => v_flex().flex_1().min_w_0().child(
+                panel("nota").flex_1().px_5().py_4().child(
                     h_flex()
                         .gap_6()
                         .items_center()
-                        .child(div().text_color(rgb(DANGER)).child("¿borrar esta nota?"))
                         .child(
-                            link("confirm", "!", "sí, borrar", "", DANGER).on_click(
-                                cx.listener(|this, _, window, cx| this.delete_selected(window, cx)),
+                            div()
+                                .text_color(rgb(FG))
+                                .child(format!("{} notas", self.notes.len())),
+                        )
+                        .child(link("new-empty", "+", "nueva nota", "ctrl+n", DIM).on_click(
+                            cx.listener(|this, _, window, cx| this.create_note(window, cx)),
+                        ))
+                        .child(self.trash_link(cx)),
+                ),
+            ),
+        }
+    }
+
+    fn trash_view(&self, cx: &mut Context<Self>) -> Div {
+        let selected = self
+            .selected_trash
+            .and_then(|id| self.trash.iter().find(|t| t.note.id == id));
+
+        let back = |cx: &mut Context<Self>| {
+            link("back", "<", "volver a notas", "ctrl+t", MID)
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_view(window, cx)))
+        };
+
+        match selected {
+            None => v_flex().flex_1().min_w_0().child(
+                panel("papelera").flex_1().px_5().py_4().child(
+                    h_flex()
+                        .gap_6()
+                        .items_center()
+                        .child(div().text_color(rgb(FG)).child(if self.trash.is_empty() {
+                            "papelera vacía".to_string()
+                        } else {
+                            format!("{} en la papelera", self.trash.len())
+                        }))
+                        .child(back(cx)),
+                ),
+            ),
+            Some(t) => {
+                let status = if self.status.is_empty() {
+                    SharedString::from("—")
+                } else {
+                    self.status.clone()
+                };
+
+                let title_panel = panel("título")
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .flex_1()
+                    .min_w_0()
+                    .px_3()
+                    .py_3()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(16.))
+                            .text_color(rgb(FG))
+                            .child(shown_title(&t.note.title)),
+                    );
+
+                let stats_panel = panel("stats").w(px(220.)).flex_none().px_4().py_3().child(
+                    v_flex()
+                        .gap_1()
+                        .child(stat("papelera", self.trash.len().to_string()))
+                        .child(stat("borrada", fmt_date(t.deleted_at)))
+                        .child(stat("expira", format!("en {}d", days_left(t.deleted_at))))
+                        .child(stat(
+                            "palabras",
+                            t.note.body.split_whitespace().count().to_string(),
+                        ))
+                        .child(stat("estado", status)),
+                );
+                let body_panel = panel("contenido")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .p_1()
+                    .child(
+                        div()
+                            .id("trash-body")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .px_2()
+                            .py_2()
+                            .children(t.note.body.split('\n').map(|l| {
+                                div()
+                                    .text_color(rgb(MID))
+                                    .child(if l.is_empty() { " ".to_string() } else { l.to_string() })
+                            })),
+                    );
+
+                let actions = match self.confirm {
+                    Some(Confirm::DeleteForever) => self.confirm_links(
+                        "¿borrar definitivamente?".to_string(),
+                        "sí, borrar",
+                        cx,
+                    ),
+                    Some(Confirm::EmptyTrash) => self.confirm_links(
+                        format!("¿vaciar la papelera ({} notas)?", self.trash.len()),
+                        "sí, vaciar",
+                        cx,
+                    ),
+                    None => h_flex()
+                        .flex_wrap()
+                        .gap_x_6()
+                        .gap_y_1()
+                        .items_center()
+                        .child(link("restore", "r", "restaurar", "", MID).on_click(
+                            cx.listener(|this, _, _, cx| this.restore_selected(cx)),
+                        ))
+                        .child(
+                            link("forever", "x", "eliminar", "supr", MID).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.confirm = Some(Confirm::DeleteForever);
+                                    cx.notify();
+                                }),
                             ),
                         )
-                        .child(link("cancel", "<", "cancelar", "", MID).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.confirm_delete = false;
+                        .child(link("empty", "!", "vaciar papelera", "", MID).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.confirm = Some(Confirm::EmptyTrash);
                                 cx.notify();
-                            },
-                        )))
-                } else {
-                    h_flex()
-                        .gap_6()
-                        .items_center()
-                        .child(
-                            link("new", "+", "nueva nota", "ctrl+n", MID).on_click(cx.listener(
-                                |this, _, window, cx| this.create_note(window, cx),
-                            )),
-                        )
-                        .child(
-                            link("find", "/", "buscar", "ctrl+f", MID).on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.search.update(cx, |s, cx| s.focus(window, cx));
-                                },
-                            )),
-                        )
-                        .child(link("delete", "x", "borrar", "", MID).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.confirm_delete = true;
-                                cx.notify();
-                            },
-                        )))
+                            }),
+                        ))
+                        .child(back(cx)),
                 };
                 let actions_panel = panel("acciones").px_4().py_3().child(actions);
 
@@ -597,22 +935,81 @@ impl Render for NotesApp {
                     .child(body_panel)
                     .child(actions_panel)
             }
-            // Sin notas: "0 notas  + nueva nota"
-            None => v_flex().flex_1().min_w_0().child(
-                panel("nota").flex_1().px_5().py_4().child(
-                    h_flex()
-                        .gap_3()
-                        .items_center()
+        }
+    }
+}
+
+impl Render for NotesApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let query = self.search.read(cx).value().to_string();
+        let datetime =
+            panel_labeled(label("~").top(px(-12.)).text_size(px(16.)).text_color(rgb(FG)))
+                .px_5()
+                .py_4()
+                .child(
+                    v_flex()
+                        .gap_1()
                         .child(
                             div()
+                                .text_size(px(42.))
                                 .text_color(rgb(FG))
-                                .child(format!("{} notas", self.notes.len())),
+                                .child(Local::now().format("%H:%M:%S").to_string()),
                         )
-                        .child(link("new-empty", "+", "nueva nota", "ctrl+n", DIM).on_click(
-                            cx.listener(|this, _, window, cx| this.create_note(window, cx)),
-                        )),
-                ),
-            ),
+                        .child(
+                            div()
+                                .text_size(px(17.))
+                                .text_color(rgb(DIM))
+                                .child(long_date()),
+                        ),
+                );
+
+        let search = panel("buscar")
+            .px_1()
+            .py_2()
+            .child(Input::new(&self.search).appearance(false).bordered(false));
+
+        let (list_title, items, empty_text) = match self.view {
+            View::Notes => {
+                let ids = self.sorted_ids(&query);
+                let items = self.note_items(&ids, cx);
+                (format!("notas ({})", items.len()), items, "sin notas")
+            }
+            View::Trash => {
+                let ids = self.sorted_trash_ids(&query);
+                let items = self.trash_items(&ids, cx);
+                (format!("papelera ({})", items.len()), items, "papelera vacía")
+            }
+        };
+        let count = items.len();
+        let list = panel(list_title)
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .py_2()
+            .child(
+                div()
+                    .id("notes-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .children(items)
+                    .when(count == 0, |d| {
+                        d.child(div().px_4().text_color(rgb(DIM)).child(empty_text))
+                    }),
+            );
+
+        let left = v_flex()
+            .w(px(360.))
+            .flex_none()
+            .gap_4()
+            .child(datetime)
+            .child(search)
+            .child(list);
+
+        let right = match self.view {
+            View::Notes => self.editor_view(cx),
+            View::Trash => self.trash_view(cx),
         };
 
         v_flex()
@@ -620,6 +1017,8 @@ impl Render for NotesApp {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::new_note))
             .on_action(cx.listener(Self::focus_search))
+            .on_action(cx.listener(Self::toggle_trash))
+            .on_action(cx.listener(Self::delete_note))
             .size_full()
             .bg(rgb(BG))
             .text_color(rgb(FG))
@@ -649,7 +1048,6 @@ fn main() {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
-            // La fuente va dentro del ejecutable: se ve igual en cualquier PC.
             let fonts: Vec<Cow<'static, [u8]>> = vec![
                 Cow::Borrowed(&include_bytes!("../assets/JetBrainsMono-Regular.ttf")[..]),
                 Cow::Borrowed(&include_bytes!("../assets/JetBrainsMono-Bold.ttf")[..]),
@@ -662,12 +1060,14 @@ fn main() {
             apply_theme(cx);
 
             #[cfg(target_os = "macos")]
-            let (new_key, find_key) = ("cmd-n", "cmd-f");
+            let (new_key, find_key, trash_key) = ("cmd-n", "cmd-f", "cmd-t");
             #[cfg(not(target_os = "macos"))]
-            let (new_key, find_key) = ("ctrl-n", "ctrl-f");
+            let (new_key, find_key, trash_key) = ("ctrl-n", "ctrl-f", "ctrl-t");
             cx.bind_keys([
                 KeyBinding::new(new_key, NewNote, Some("NotesApp")),
                 KeyBinding::new(find_key, FocusSearch, Some("NotesApp")),
+                KeyBinding::new(trash_key, ToggleTrash, Some("NotesApp")),
+                KeyBinding::new("delete", DeleteNote, Some("NotesApp")),
             ]);
 
             let options = WindowOptions {
