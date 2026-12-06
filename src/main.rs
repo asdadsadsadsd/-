@@ -1,5 +1,8 @@
 #![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
 
+mod sync;
+mod secure_storage;
+
 use std::{borrow::Cow, fs, path::PathBuf, time::Duration};
 
 use chrono::{DateTime, Datelike, Local};
@@ -13,8 +16,9 @@ use gpui_kit::{
     *,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use sync::{CloudData, SyncConfig, merge, pull_from_gist, push_to_gist};
 
-actions!(notes, [NewNote, FocusSearch, ToggleTrash, DeleteNote, SelectNext, SelectPrev, SelectNote, EscapeList, TogglePin]);
+actions!(notes, [NewNote, FocusSearch, ToggleTrash, DeleteNote, SelectNext, SelectPrev, SelectNote, EscapeList, TogglePin, ConfigureSync, RemoveSync]);
 
 const TRASH_DAYS: i64 = 30;
 
@@ -183,7 +187,6 @@ fn apply_theme(cx: &mut App) {
         c.scrollbar = col(BG);
         c.scrollbar_thumb = col(0x3a3a3a);
         c.scrollbar_thumb_hover = col(0x555555);
-        // Botones de la ventana (minimizar / maximizar / cerrar)
         c.secondary = col(BG);
         c.secondary_foreground = col(FG);
         c.secondary_hover = col(0x262626);
@@ -215,14 +218,34 @@ fn long_date() -> String {
     )
 }
 
-fn fmt_date(secs: i64) -> String {
+pub fn fmt_date(secs: i64) -> String {
     DateTime::from_timestamp(secs, 0)
         .map(|d| d.with_timezone(&Local).format("%d/%m %H:%M").to_string())
         .unwrap_or_default()
 }
 
+fn open_url(url: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open")
+            .arg(url)
+            .spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open")
+            .arg(url)
+            .spawn();
+    }
+}
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 struct Note {
     #[serde(default)]
     id: u64,
@@ -233,22 +256,22 @@ struct Note {
     pinned: bool,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 struct Trashed {
     #[serde(flatten)]
     note: Note,
     deleted_at: i64,
 }
 
-fn now() -> i64 {
+pub fn now() -> i64 {
     Local::now().timestamp()
 }
 
-fn days_left(deleted_at: i64) -> i64 {
+pub fn days_left(deleted_at: i64) -> i64 {
     (TRASH_DAYS - (now() - deleted_at) / 86_400).max(0)
 }
 
-fn shown_title(title: &str) -> String {
+pub fn shown_title(title: &str) -> String {
     if title.trim().is_empty() {
         "sin título".to_string()
     } else {
@@ -277,7 +300,13 @@ fn load_json<T: DeserializeOwned>(path: &PathBuf) -> Vec<T> {
     match serde_json::from_str(&raw) {
         Ok(items) => items,
         Err(_) => {
-            let _ = fs::rename(path, path.with_extension("json.bak"));
+            let mut backup = path.with_extension("json.bak");
+            let mut counter = 1;
+            while backup.exists() {
+                backup = path.with_extension(format!("json.bak.{}", counter));
+                counter += 1;
+            }
+            let _ = fs::rename(path, backup);
             Vec::new()
         }
     }
@@ -316,6 +345,15 @@ enum Confirm {
     EmptyTrash,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SyncStatus {
+    Idle,
+    Syncing,
+    Synced,
+    Conflict,
+    Error,
+}
+
 struct NotesApp {
     notes: Vec<Note>,
     trash: Vec<Trashed>,
@@ -326,6 +364,13 @@ struct NotesApp {
     notes_path: PathBuf,
     trash_path: PathBuf,
     status: SharedString,
+
+    sync_config: Option<SyncConfig>,
+    sync_status: SyncStatus,
+    push_timer: Option<tokio::time::Instant>,
+    show_sync_setup: bool,
+    sync_setup_input: Entity<InputState>,
+    sync_token: Option<String>,
 
     focus_handle: FocusHandle,
     search: Entity<InputState>,
@@ -344,6 +389,7 @@ impl NotesApp {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("buscar…"));
         let title = cx.new(|cx| InputState::new(window, cx).placeholder("título"));
         let body = cx.new(|cx| TextareaState::new(window, cx).placeholder("escribe tu nota…"));
+        let sync_setup_input = cx.new(|cx| InputState::new(window, cx).placeholder("GitHub Personal Access Token (gist scope)"));
 
         let subs = vec![
             cx.subscribe_in(&search, window, |_, _, ev: &InputEvent, _, cx| {
@@ -365,6 +411,43 @@ impl NotesApp {
 
         cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_secs(1)).await;
+            this.update(cx, |this, cx| {
+                if let Some(timer) = this.push_timer {
+                    if tokio::time::Instant::now() >= timer {
+                        this.push_timer = None;
+                        if let Some(cfg) = &this.sync_config {
+                            let notes = this.notes.clone();
+                            let trash = this.trash.clone();
+                            let token = this.sync_token.clone();
+                            let cfg = cfg.clone();
+                            cx.spawn(async move |this, cx| {
+                                let data = CloudData {
+                                    notes,
+                                    trash,
+                                    version: 1,
+                                    updated_at: chrono::Utc::now().to_rfc3339(),
+                                };
+                                if let Some(token) = token {
+                                    if let Err(e) = push_to_gist(&cfg, &data, &token).await {
+                                        this.update(cx, |this, cx| {
+                                            this.sync_status = SyncStatus::Error;
+                                            this.status = format!("push error: {}", e).into();
+                                            cx.notify();
+                                        }).ok();
+                                    } else {
+                                        this.update(cx, |this, cx| {
+                                            this.sync_status = SyncStatus::Synced;
+                                            cx.notify();
+                                        }).ok();
+                                    }
+                                }
+                            }).detach();
+                        }
+                    }
+                }
+                cx.notify();
+            }).ok();
+
             if this.update(cx, |_, cx| cx.notify()).is_err() {
                 break;
             }
@@ -381,6 +464,12 @@ impl NotesApp {
             notes_path,
             trash_path,
             status: SharedString::default(),
+            sync_config: None,
+            sync_status: SyncStatus::Idle,
+            push_timer: None,
+            show_sync_setup: false,
+            sync_setup_input,
+            sync_token: None,
             focus_handle: cx.focus_handle(),
             search,
             title,
@@ -392,6 +481,60 @@ impl NotesApp {
             app.select(first, window, cx);
         }
         app.focus_handle.focus(window, cx);
+
+        cx.spawn(async move |this, cx| {
+            let token = match secure_storage::load_token() {
+                Ok(Some(t)) => t,
+                Ok(None) => {
+                    return;
+                }
+                Err(e) => {
+                    eprintln!("Sync token load error: {}", e);
+                    return;
+                }
+            };
+            let config = SyncConfig { gist_id: None };
+            this.update(cx, |this, cx| {
+                this.sync_config = Some(config.clone());
+                this.sync_token = Some(token.clone());
+                this.sync_status = SyncStatus::Syncing;
+                cx.notify();
+            }).ok();
+
+            match pull_from_gist(&config, &token).await {
+                Ok(remote) => {
+                    this.update(cx, |this, cx| {
+                        let mut next_id = this.next_id();
+                        let (merged, conflicts) = merge(
+                            CloudData {
+                                notes: this.notes.clone(),
+                                trash: this.trash.clone(),
+                                version: 1,
+                                updated_at: chrono::Utc::now().to_rfc3339(),
+                            },
+                            remote,
+                            &mut || { let id = next_id; next_id += 1; id },
+                        );
+                        this.notes = merged.notes;
+                        this.trash = merged.trash;
+                        if !conflicts.is_empty() {
+                            this.sync_status = SyncStatus::Conflict;
+                        } else {
+                            this.sync_status = SyncStatus::Synced;
+                        }
+                        cx.notify();
+                    }).ok();
+                }
+                Err(e) => {
+                    this.update(cx, |this, cx| {
+                        this.sync_status = SyncStatus::Error;
+                        this.status = format!("sync error: {}", e).into();
+                        cx.notify();
+                    }).ok();
+                }
+            }
+        }).detach();
+
         app
     }
 
@@ -440,6 +583,7 @@ impl NotesApp {
         match write_json(&self.notes_path, &self.notes) {
             Ok(()) => {
                 self.status = "guardado".into();
+                self.schedule_push();
                 Ok(())
             }
             Err(e) => {
@@ -452,11 +596,20 @@ impl NotesApp {
 
     fn persist_trash(&mut self) -> bool {
         match write_json(&self.trash_path, &self.trash) {
-            Ok(()) => true,
+            Ok(()) => {
+                self.schedule_push();
+                true
+            }
             Err(e) => {
                 self.status = format!("error: {e}").into();
                 false
             }
+        }
+    }
+
+    fn schedule_push(&mut self) {
+        if self.sync_config.is_some() {
+            self.push_timer = Some(tokio::time::Instant::now() + tokio::time::Duration::from_secs(2));
         }
     }
     fn purge_expired(&mut self) {
@@ -600,6 +753,24 @@ impl NotesApp {
         }
     }
 
+    fn configure_sync(&mut self, _: &ConfigureSync, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_sync_setup = true;
+        self.sync_setup_input.update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    fn remove_sync(&mut self, _: &ConfigureSync, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(e) = secure_storage::delete_token() {
+            self.status = format!("error eliminando sync: {}", e).into();
+        } else {
+            self.sync_config = None;
+            self.sync_token = None;
+            self.sync_status = SyncStatus::Idle;
+            self.status = "sync desactivado".into();
+        }
+        cx.notify();
+    }
+
     fn toggle_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.confirm = None;
         self.status = SharedString::default();
@@ -638,7 +809,6 @@ impl NotesApp {
         }
         self.notes.remove(pos);
         if let Err(_) = self.persist() {
-            // Rollback: put note back, remove from trash
             self.notes.insert(pos, note);
             self.trash.pop();
             let _ = self.persist_trash();
@@ -670,7 +840,6 @@ impl NotesApp {
         let note = restored.note.clone();
         self.notes.push(note);
         if let Err(_) = self.persist() {
-            // Rollback: remove from notes, put back in trash
             self.notes.pop();
             self.trash.insert(pos, restored);
             let _ = self.persist_trash();
@@ -854,6 +1023,12 @@ impl NotesApp {
                             }
                         },
                     )))
+                    .child(link("sync", "☁", "configurar sync", "ctrl+s", MID).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.show_sync_setup = true;
+                            cx.notify();
+                        },
+                    )))
                     .child(self.trash_link(cx));
                 let actions_panel = panel("acciones").px_4().py_3().child(actions);
 
@@ -878,6 +1053,12 @@ impl NotesApp {
                         .child(link("new-empty", "+", "nueva nota", "ctrl+n", DIM).on_click(
                             cx.listener(|this, _, window, cx| this.create_note(window, cx)),
                         ))
+                        .child(link("sync-empty", "☁", "configurar sync", "ctrl+s", DIM).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.show_sync_setup = true;
+                                cx.notify();
+                            },
+                        )))
                         .child(self.trash_link(cx)),
                 ),
             ),
@@ -1098,6 +1279,8 @@ impl Render for NotesApp {
             .on_action(cx.listener(Self::select_note))
             .on_action(cx.listener(Self::escape_list))
             .on_action(cx.listener(Self::toggle_pin))
+            .on_action(cx.listener(Self::configure_sync))
+            .on_action(cx.listener(Self::remove_sync))
             .size_full()
             .bg(rgb(BG))
             .text_color(rgb(FG))
@@ -1106,7 +1289,31 @@ impl Render for NotesApp {
             .child(
                 TitleBar::new()
                     .bg(rgb(BG))
-                    .child(div().text_size(px(16.)).text_color(rgb(FG)).child("~")),
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .child(div().text_size(px(16.)).text_color(rgb(FG)).child("~"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(14.))
+                                    .text_color(match self.sync_status {
+                                        SyncStatus::Synced => rgb(0x4ec9b0),
+                                        SyncStatus::Syncing => rgb(0xdcdcaa),
+                                        SyncStatus::Conflict => rgb(0xce9178),
+                                        SyncStatus::Error => rgb(0xf44747),
+                                        SyncStatus::Idle => rgb(DIM),
+                                    })
+                                    .child(match self.sync_status {
+                                        SyncStatus::Synced => "☁",
+                                        SyncStatus::Syncing => "⟳",
+                                        SyncStatus::Conflict => "⚠",
+                                        SyncStatus::Error => "✗",
+                                        SyncStatus::Idle => "",
+                                    }),
+                            ),
+                    ),
             )
             .child(
                 div()
@@ -1120,6 +1327,134 @@ impl Render for NotesApp {
                     .child(left)
                     .child(right),
             )
+            .when(self.show_sync_setup, move |this| {
+                let notes = self.notes.clone();
+                let trash = self.trash.clone();
+                let sync_setup_input = self.sync_setup_input.clone();
+                this.child(
+                    div()
+                        .absolute()
+                        .top(px(0.))
+                        .left(px(0.))
+                        .right(px(0.))
+                        .bottom(px(0.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            panel("configurar sync")
+                                .w(px(480.))
+                                .flex()
+                                .flex_col()
+                                .gap_4()
+                                .px_5()
+                                .py_5()
+                                .child(
+                                    v_flex()
+                                        .gap_2()
+                                        .child(
+                                            div().text_color(rgb(FG)).child("GitHub Personal Access Token")
+                                        )
+                                        .child(
+                                            div().text_xs().text_color(rgb(DIM)).child(
+                                                "Crea uno en "
+                                            )
+                                                .child(link("gh-classic", "→", "GitHub Settings → Tokens (classic)", "", 0x4ec9b0).on_click(cx.listener(|_, _, _, _| {
+                                                    let _ = open_url("https://github.com/settings/tokens");
+                                                })))
+                                                .child(div().text_xs().text_color(rgb(DIM)).child(" con scope 'gist'"))
+                                        )
+                                        .child(
+                                            div().text_xs().text_color(rgb(DIM)).child(
+                                                "O usa tokens finos: "
+                                            )
+                                                .child(link("gh-fine", "→", "GitHub Settings → Fine-grained tokens", "", 0x4ec9b0).on_click(cx.listener(|_, _, _, _| {
+                                                    let _ = open_url("https://github.com/settings/personal-access-tokens");
+                                                })))
+                                                .child(div().text_xs().text_color(rgb(DIM)).child(" (más seguros)"))
+                                        )
+                                        .child(
+                                            Input::new(&sync_setup_input)
+                                                .appearance(false)
+                                                .bordered(true)
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .justify_end()
+                                                .gap_3()
+                                                .child(
+                                                    link("cancel-sync", "✕", "cancelar", "", MID)
+                                                        .on_click(cx.listener(|this, _, window, cx| {
+                                                            this.show_sync_setup = false;
+                                                            this.sync_setup_input.update(cx, |s, cx| s.set_value("", window, cx));
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                                .child(
+                                                    link("save-sync", "✓", "guardar", "enter", 0x4ec9b0)
+                                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                                            let token = this.sync_setup_input.read(cx).value().to_string();
+                                                            if token.is_empty() {
+                                                                this.status = "token requerido".into();
+                                                                cx.notify();
+                                                                return;
+                                                            }
+                                                            if let Err(e) = secure_storage::validate_token_format(&token) {
+                                                                this.status = format!("token inválido: {}", e).into();
+                                                                cx.notify();
+                                                                return;
+                                                            }
+                                                            this.sync_setup_input.update(cx, |s, cx| s.set_value("", window, cx));
+                                                            this.status = "validando token...".into();
+                                                            cx.notify();
+                                                            let notes = notes.clone();
+                                                            let trash = trash.clone();
+                                                            let token_clone = token.clone();
+                                                            cx.spawn(async move |this, cx| {
+                                                                if let Err(e) = secure_storage::test_token(&token_clone).await {
+                                                                    this.update(cx, |this, cx| {
+                                                                        this.status = format!("token inválido: {}", e).into();
+                                                                        cx.notify();
+                                                                    }).ok();
+                                                                    return;
+                                                                }
+                                                                if let Err(e) = secure_storage::store_token(&token_clone) {
+                                                                    this.update(cx, |this, cx| {
+                                                                        this.status = format!("error guardando: {}", e).into();
+                                                                        cx.notify();
+                                                                    }).ok();
+                                                                    return;
+                                                                }
+                                                                let cfg = SyncConfig { gist_id: None };
+                                                                let data = CloudData {
+                                                                    notes,
+                                                                    trash,
+                                                                    version: 1,
+                                                                    updated_at: chrono::Utc::now().to_rfc3339(),
+                                                                };
+                                                                if let Err(e) = push_to_gist(&cfg, &data, &token_clone).await {
+                                                                    this.update(cx, |this, cx| {
+                                                                        this.status = format!("push error: {}", e).into();
+                                                                        cx.notify();
+                                                                    }).ok();
+                                                                } else {
+                                                                    this.update(cx, |this, cx| {
+                                                                        this.sync_config = Some(cfg);
+                                                                        this.sync_token = Some(token_clone);
+                                                                        this.sync_status = SyncStatus::Synced;
+                                                                        this.show_sync_setup = false;
+                                                                        this.status = "sync configurado".into();
+                                                                        cx.notify();
+                                                                    }).ok();
+                                                                }
+                                                            }).detach();
+                                                        })),
+                                                ),
+                                        ),
+                                ),
+                        ),
+                )
+            })
     }
 }
 
@@ -1152,6 +1487,8 @@ fn main() {
                 KeyBinding::new("enter", SelectNote, Some("NotesApp")),
                 KeyBinding::new("escape", EscapeList, Some("NotesApp")),
                 KeyBinding::new("p", TogglePin, Some("NotesApp")),
+                KeyBinding::new("ctrl-s", ConfigureSync, Some("NotesApp")),
+                KeyBinding::new("ctrl-d", RemoveSync, Some("NotesApp")),
             ]);
 
             let options = WindowOptions {

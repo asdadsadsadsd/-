@@ -10,3 +10,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = "0.4"
 dirs = "5"
+reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
+tokio = { version = "1", features = ["rt", "macros", "time"] }
+# Security dependencies
+keyring = "4.2"
+zeroize = "1.8"
+aes-gcm = "0.10"
+rand = "0.8"
+base64 = "0.22"
