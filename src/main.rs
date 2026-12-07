@@ -57,8 +57,7 @@ fn label(title: impl Into<SharedString>) -> Div {
 fn panel_labeled(label: Div) -> Div {
     div()
         .relative()
-        .border_1()
-        .border_color(rgb(BORDER))
+        .child(div().absolute().inset_0().border_1().border_color(rgb(BORDER)))
         .child(label)
 }
 
@@ -86,6 +85,21 @@ fn link(
         .when(!hint.is_empty(), |d| {
             d.child(div().text_xs().text_color(rgb(DIM)).child(hint))
         })
+}
+
+fn stat_wrap(name: &'static str, value: impl Into<SharedString>) -> Div {
+    div()
+        .flex()
+        .items_start()
+        .gap_2()
+        .child(div().flex_none().text_color(rgb(DIM)).child(name))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_color(rgb(FG))
+                .child(value.into()),
+        )
 }
 
 fn stat(name: &'static str, value: impl Into<SharedString>) -> Div {
@@ -1006,14 +1020,14 @@ impl NotesApp {
                     .py_1()
                     .child(Input::new(&self.title).appearance(false).bordered(false).large());
 
-                let stats_panel = panel("stats").w(px(220.)).flex_none().px_4().py_3().child(
+                let stats_panel = panel("stats").min_w(px(220.)).max_w(px(360.)).flex_none().px_4().py_3().child(
                     v_flex()
                         .gap_1()
                         .child(stat("notas", self.notes.len().to_string()))
                         .child(stat("palabras", words.to_string()))
                         .child(stat("chars", chars.to_string()))
                         .child(stat("editada", fmt_date(n.updated)))
-                        .child(stat("estado", status)),
+                        .child(stat_wrap("estado", status)),
                 );
 
                 let body_panel = panel("contenido")
@@ -1152,7 +1166,7 @@ impl NotesApp {
                             .child(shown_title(&t.note.title)),
                     );
 
-                let stats_panel = panel("stats").w(px(220.)).flex_none().px_4().py_3().child(
+                let stats_panel = panel("stats").min_w(px(220.)).max_w(px(360.)).flex_none().px_4().py_3().child(
                     v_flex()
                         .gap_1()
                         .child(stat("papelera", self.trash.len().to_string()))
@@ -1162,7 +1176,7 @@ impl NotesApp {
                             "palabras",
                             t.note.body.split_whitespace().count().to_string(),
                         ))
-                        .child(stat("estado", status)),
+                        .child(stat_wrap("estado", status)),
                 );
                 let body_panel = panel("contenido")
                     .flex()
@@ -1709,6 +1723,7 @@ fn render_sync_setup(
         .child(
             panel("configurar sync")
                 .w(px(480.))
+                .bg(rgb(BG))
                 .flex()
                 .flex_col()
                 .gap_4()
