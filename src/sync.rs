@@ -2,6 +2,7 @@ use crate::{Note, Trashed, crypto::EncryptedEnvelope};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use zeroize::Zeroizing;
 
 const GIST_API: &str = "https://api.github.com/gists";
 const GIST_FILENAME: &str = "notes.json.enc";
@@ -133,7 +134,15 @@ async fn gist_request(
     Ok(resp)
 }
 
+/// Crea el gist de sincronización. Corre en el runtime de Tokio (ver `net.rs`).
 pub async fn create_gist(data: &CloudData, token: &str, passphrase: &str) -> Result<String, String> {
+    let data = data.clone();
+    let token = Zeroizing::new(token.to_owned());
+    let passphrase = Zeroizing::new(passphrase.to_owned());
+    crate::net::run(async move { create_gist_impl(&data, &token, &passphrase).await }).await
+}
+
+async fn create_gist_impl(data: &CloudData, token: &str, passphrase: &str) -> Result<String, String> {
     let json = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
     let envelope = EncryptedEnvelope::encrypt(json.as_bytes(), passphrase)?;
 
@@ -163,7 +172,16 @@ pub async fn create_gist(data: &CloudData, token: &str, passphrase: &str) -> Res
     Ok(gist.id)
 }
 
+/// Sube las notas al gist. Corre en el runtime de Tokio (ver `net.rs`).
 pub async fn push_to_gist(config: &SyncConfig, data: &CloudData, token: &str, passphrase: &str) -> Result<(), String> {
+    let config = config.clone();
+    let data = data.clone();
+    let token = Zeroizing::new(token.to_owned());
+    let passphrase = Zeroizing::new(passphrase.to_owned());
+    crate::net::run(async move { push_to_gist_impl(&config, &data, &token, &passphrase).await }).await
+}
+
+async fn push_to_gist_impl(config: &SyncConfig, data: &CloudData, token: &str, passphrase: &str) -> Result<(), String> {
     let gist_id = config.gist_id.as_ref().ok_or("No gist ID configured")?;
 
     validate_gist_id(gist_id)?;
@@ -197,7 +215,13 @@ pub async fn push_to_gist(config: &SyncConfig, data: &CloudData, token: &str, pa
     Ok(())
 }
 
+/// Busca el gist de sincronización. Corre en el runtime de Tokio (ver `net.rs`).
 pub async fn find_existing_gist(token: &str) -> Result<Option<String>, String> {
+    let token = Zeroizing::new(token.to_owned());
+    crate::net::run(async move { find_existing_gist_impl(&token).await }).await
+}
+
+async fn find_existing_gist_impl(token: &str) -> Result<Option<String>, String> {
     let client = client()?;
     let mut page = 1;
     const PER_PAGE: u32 = 100;
@@ -266,7 +290,15 @@ fn needs_raw_download(detail: &GistFileDetail) -> bool {
     detail.truncated == Some(true) || detail.content.is_none()
 }
 
+/// Descarga y descifra las notas del gist. Corre en el runtime de Tokio (ver `net.rs`).
 pub async fn pull_from_gist(config: &SyncConfig, token: &str, passphrase: &str) -> Result<CloudData, String> {
+    let config = config.clone();
+    let token = Zeroizing::new(token.to_owned());
+    let passphrase = Zeroizing::new(passphrase.to_owned());
+    crate::net::run(async move { pull_from_gist_impl(&config, &token, &passphrase).await }).await
+}
+
+async fn pull_from_gist_impl(config: &SyncConfig, token: &str, passphrase: &str) -> Result<CloudData, String> {
     let gist_id = config.gist_id.as_ref().ok_or("No gist ID configured")?;
 
     validate_gist_id(gist_id)?;

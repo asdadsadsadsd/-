@@ -3,6 +3,7 @@ use crate::sync::SyncConfig;
 use keyring::Entry;
 use std::path::PathBuf;
 use std::sync::Arc;
+use zeroize::Zeroizing;
 
 const SERVICE_NAME: &str = "gpui-notes";
 const KEYRING_ACCOUNT: &str = "sync-token";
@@ -81,7 +82,14 @@ pub fn validate_token_format(token: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Comprueba el token contra la API de GitHub (se ejecuta en el runtime de Tokio).
 pub async fn test_token(token: &str) -> Result<(), String> {
+    // Copia que se borra de memoria al terminar, igual que el resto de secretos.
+    let token = Zeroizing::new(token.to_owned());
+    crate::net::run(async move { test_token_impl(&token).await }).await
+}
+
+async fn test_token_impl(token: &str) -> Result<(), String> {
     let client = reqwest::Client::builder()
         .user_agent("gpui-notes/0.1.0")
         .build()

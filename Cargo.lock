@@ -2685,13 +2685,13 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "dirs 5.0.1",
+ "futures",
  "gpui-kit",
  "keyring",
  "reqwest",
  "serde",
  "serde_json",
  "tokio",
- "windows-sys 0.61.2",
  "zeroize",
 ]
 
