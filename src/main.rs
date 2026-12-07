@@ -388,6 +388,8 @@ struct NotesApp {
     trash_path: PathBuf,
     status: SharedString,
 
+    sync_loaded: bool,
+    sync_error: SharedString,
     sync_config: Option<SyncConfig>,
     sync_status: SyncStatus,
     push_timer: Option<tokio::time::Instant>,
@@ -457,8 +459,7 @@ impl NotesApp {
                                     match push_to_gist(&cfg, &data, token.expose_secret(), passphrase.expose_secret()).await {
                                         Err(e) => {
                                             this.update(cx, |this, cx| {
-                                                this.sync_status = SyncStatus::Error;
-                                                this.status = format!("push error: {}", e).into();
+                                                this.set_sync_error(format!("push error: {}", e));
                                                 cx.notify();
                                             }).ok();
                                         }
@@ -493,6 +494,8 @@ impl NotesApp {
             notes_path,
             trash_path,
             status: SharedString::default(),
+            sync_loaded: false,
+            sync_error: SharedString::default(),
             sync_config: None,
             sync_status: SyncStatus::Idle,
             push_timer: None,
@@ -514,37 +517,49 @@ impl NotesApp {
         app.focus_handle.focus(window, cx);
 
         cx.spawn(async move |this, cx| {
-            let token = match load_token() {
-                Ok(Some(t)) => t,
+            // La config va primero: si el sync nunca se configuró, ni se toca el almacén
+            // de credenciales (no hay nada que leer ni errores que mostrar).
+            let loaded: Result<Option<(SyncConfig, Arc<SecretString>, Arc<SecretString>)>, String> =
+                (|| {
+                    let Some(config) = load_sync_config()
+                        .map_err(|e| format!("sync: no se pudo leer la configuración ({e})"))?
+                    else {
+                        return Ok(None);
+                    };
+                    // Si hay config, el token y la contraseña DEBEN estar en el almacén.
+                    let token = load_token()
+                        .map_err(|e| format!("sync: no se pudo leer el token ({e})"))?
+                        .ok_or_else(|| {
+                            "sync: falta el token en el almacén de credenciales".to_string()
+                        })?;
+                    let passphrase = load_passphrase()
+                        .map_err(|e| format!("sync: no se pudo leer la contraseña ({e})"))?
+                        .ok_or_else(|| {
+                            "sync: falta la contraseña en el almacén de credenciales".to_string()
+                        })?;
+                    Ok(Some((config, token, passphrase)))
+                })();
+
+            let (config, token, passphrase) = match loaded {
+                Ok(Some(all)) => all,
                 Ok(None) => {
+                    this.update(cx, |this, cx| {
+                        this.sync_loaded = true;
+                        cx.notify();
+                    }).ok();
                     return;
                 }
-                Err(e) => {
-                    eprintln!("Sync token load error: {}", e);
-                    return;
-                }
-            };
-            let passphrase = match load_passphrase() {
-                Ok(Some(p)) => p,
-                Ok(None) => {
-                    return;
-                }
-                Err(e) => {
-                    eprintln!("Sync passphrase load error: {}", e);
-                    return;
-                }
-            };
-            let config = match load_sync_config() {
-                Ok(Some(cfg)) => cfg,
-                Ok(None) => {
-                    return;
-                }
-                Err(e) => {
-                    eprintln!("Sync config load error: {}", e);
+                Err(msg) => {
+                    this.update(cx, |this, cx| {
+                        this.sync_loaded = true;
+                        this.set_sync_error(msg);
+                        cx.notify();
+                    }).ok();
                     return;
                 }
             };
             this.update(cx, |this, cx| {
+                this.sync_loaded = true;
                 this.sync_config = Some(config.clone());
                 this.sync_token = Some(token.clone());
                 this.sync_passphrase = Some(passphrase.clone());
@@ -578,8 +593,7 @@ impl NotesApp {
                 }
                 Err(e) => {
                     this.update(cx, |this, cx| {
-                        this.sync_status = SyncStatus::Error;
-                        this.status = format!("sync error: {}", e).into();
+                        this.set_sync_error(format!("sync error: {}", e));
                         cx.notify();
                     }).ok();
                 }
@@ -629,6 +643,31 @@ impl NotesApp {
             + 1
     }
 
+    fn set_sync_error(&mut self, msg: String) {
+        self.sync_status = SyncStatus::Error;
+        self.sync_error = msg.clone().into();
+        self.status = msg.into();
+    }
+
+    fn sync_summary(&self) -> SharedString {
+        if !self.sync_loaded {
+            return "cargando sync…".into();
+        }
+        if self.sync_status == SyncStatus::Error {
+            return self.sync_error.clone();
+        }
+        if self.sync_config.is_none() {
+            return "sync sin configurar".into();
+        }
+        let text: &'static str = match self.sync_status {
+            SyncStatus::Syncing => "sincronizando…",
+            SyncStatus::Conflict => "sync: hay conflictos",
+            SyncStatus::Synced => "sync al día",
+            SyncStatus::Idle | SyncStatus::Error => "sync configurado",
+        };
+        text.into()
+    }
+
     fn remove_sync(&mut self, _: &ConfigureSync, _window: &mut Window, cx: &mut Context<Self>) {
         let _ = delete_token();
         let _ = delete_passphrase();
@@ -637,6 +676,7 @@ impl NotesApp {
         self.sync_token = None;
         self.sync_passphrase = None;
         self.sync_status = SyncStatus::Idle;
+        self.sync_error = SharedString::default();
         self.status = "sync desactivado".into();
         cx.notify();
     }
@@ -1005,7 +1045,7 @@ impl NotesApp {
                 let words = n.body.split_whitespace().count();
                 let chars = n.body.chars().count();
                 let status = if self.status.is_empty() {
-                    SharedString::from("—")
+                    self.sync_summary()
                 } else {
                     self.status.clone()
                 };
@@ -1145,7 +1185,7 @@ impl NotesApp {
             ),
             Some(t) => {
                 let status = if self.status.is_empty() {
-                    SharedString::from("—")
+                    self.sync_summary()
                 } else {
                     self.status.clone()
                 };
@@ -1762,6 +1802,9 @@ fn main() {
                 KeyBinding::new("enter", SelectNote, Some("NotesApp")),
                 KeyBinding::new("escape", EscapeList, Some("NotesApp")),
                 KeyBinding::new("p", TogglePin, Some("NotesApp")),
+                // Dentro de un campo de texto, la `p` debe escribirse y no fijar la nota
+                // (los campos tienen el contexto "Input"; NoAction anula el atajo ahí).
+                KeyBinding::new("p", NoAction, Some("Input")),
                 KeyBinding::new("ctrl-s", ConfigureSync, Some("NotesApp")),
                 KeyBinding::new("ctrl-d", RemoveSync, Some("NotesApp")),
             ]);
